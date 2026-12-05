@@ -54,6 +54,7 @@ with zipfile.ZipFile(output, 'w', compression=zipfile.ZIP_DEFLATED, compressleve
     entries = {'[Content_Types].xml': content_types.encode(), 'extension.vsixmanifest': manifest.encode(), **{'extension/' + name: data for name, data in files.items()}}
     for name, data in sorted(entries.items()):
         info = zipfile.ZipInfo(name, date_time=(2026, 1, 1, 0, 0, 0))
+        info.create_system = 3
         info.compress_type = zipfile.ZIP_DEFLATED
         info.external_attr = 0o100644 << 16
         archive.writestr(info, data)
