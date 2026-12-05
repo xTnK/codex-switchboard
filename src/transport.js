@@ -3,9 +3,12 @@ const net = require('node:net');
 const crypto = require('node:crypto');
 const path = require('node:path');
 
-function endpoint(root, nonce) {
+function endpoint(root, nonce, platform = process.platform) {
   const name = crypto.createHash('sha256').update(`${root}:${nonce}`).digest('hex').slice(0, 28);
-  return process.platform === 'win32' ? `\\\\.\\pipe\\codex-switchboard-${name}` : path.join(root, `ipc-${name}.sock`);
+  // macOS sockaddr_un paths are limited to roughly 104 bytes. VS Code global
+  // storage and macOS TMPDIR paths can already exceed that before a file name.
+  const uid = typeof process.getuid === 'function' ? process.getuid() : 0;
+  return platform === 'win32' ? `\\\\.\\pipe\\codex-switchboard-${name}` : path.posix.join('/tmp', `codex-switchboard-${uid}`, `${name}.sock`);
 }
 
 function control(record, action, timeout = 12000) {

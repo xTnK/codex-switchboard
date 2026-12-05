@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const net = require('node:net');
 const { spawn } = require('node:child_process');
-const { readJson, writeJson, acquireLock, inside } = require('./files');
+const { readJson, writeJson, acquireLock, inside, privateDirectory } = require('./files');
 const { endpoint, authorized } = require('./transport');
 const { codexArgs, syncConfig } = require('./home');
 const { codexProcesses } = require('./processes');
@@ -76,6 +76,7 @@ async function run(root, args, options = {}) {
     if (process.platform !== 'win32') { try { fs.unlinkSync(record.endpoint); } catch {} }
   };
   try {
+    if (process.platform !== 'win32') privateDirectory(path.dirname(record.endpoint));
     if (!options.skipProcessCheck) {
       let other = await codexProcesses();
       for (let attempt = 0; other.length && attempt < 20; attempt++) {
@@ -164,8 +165,9 @@ async function run(root, args, options = {}) {
     close();
     return code;
   } catch (error) {
+    process.stdin.destroy();
     if (child && !exited) { child.stdin.end(); await exitPromise; }
-    if (server?.listening) server.close();
+    if (server?.listening) await new Promise(resolve => server.close(resolve));
     close(); throw error;
   }
 }

@@ -8,7 +8,7 @@ const { inside, atomicWrite, privateDirectory, acquireLock, removeOwnedDirectory
 const { prepareHome, codexArgs } = require('../src/home');
 const { Activity, Lines, cleanEnvironment } = require('../src/bridge');
 const { launcherText } = require('../src/launcher');
-const { authorized } = require('../src/transport');
+const { authorized, endpoint } = require('../src/transport');
 
 test('protected runtime shares conversation directories while keeping auth separate', t => {
   const root = temporary(t), shared = path.join(root, 'shared'); fs.mkdirSync(shared);
@@ -56,6 +56,11 @@ test('IPC capability validation rejects wrong or malformed capabilities', () => 
   assert.equal(authorized('a'.repeat(64), 'b'.repeat(64)), false);
   assert.equal(authorized('a'.repeat(64), undefined), false);
   assert.equal(authorized('a'.repeat(64), 'é'.repeat(64)), false);
+});
+test('Unix control sockets remain below macOS path limits for long storage homes', () => {
+  const socket = endpoint('/Users/example/' + 'long-storage-path/'.repeat(30), 'a'.repeat(64), 'darwin');
+  assert.ok(Buffer.byteLength(socket) < 100);
+  assert.ok(socket.startsWith('/tmp/codex-switchboard-'));
 });
 test('Windows launcher uses a native process with no command shell', () => {
   const root = path.resolve('safe-root'), script = path.resolve('bridge.js');
