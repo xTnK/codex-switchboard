@@ -1,0 +1,40 @@
+# Security model
+
+## Scope
+
+Switchboard is a local account manager. Its trusted computing base includes VS Code and its SecretStorage backend, the operating system, Node built-ins, the selected official Codex binary, and all code running with the user's privileges. It does not isolate mutually untrusted accounts or protect against same-user malware or administrators.
+
+Zero dependencies reduces the supply-chain surface; it does not prove the code is secure. This first release has not received an independent security audit.
+
+## Invariants
+
+1. Passwords are never requested, stored, forwarded, or logged.
+2. Browser OAuth and refresh are delegated to official Codex. The extension has no HTTP client, custom token endpoint, or quota API.
+3. Inactive account credentials use VS Code SecretStorage, never `globalState`, settings, JSON profile stores, or Settings Sync.
+4. Active credentials exist as a private Codex runtime cache and may remain after a crash. Successful SecretStorage persistence precedes deletion.
+5. User-supplied nicknames, file names, IDs, and workspace settings cannot become shell commands. Codex launches use `spawn`/`execFile` without a shell. Windows uses a locally compiled C# launcher with `UseShellExecute=false` and CRT argument quoting; Unix uses a fixed quoted `exec` launcher.
+6. The main canonical `auth.json` is not replaced or deleted. Reusing the same login concurrently elsewhere is unsupported.
+7. A live managed turn, outstanding protocol request, or approval blocks a switch. Switchboard never kills an unrelated process and does not force-stop a busy tool.
+8. Local control uses a random 256-bit capability, bounded messages, and a local named pipe/Unix socket. No TCP listener exists. A same-user attacker can read the capability; this is outside the threat boundary.
+9. History import rejects symbolic-link traversal and non-UUID identities, checks the preview against current hashes, journals changes, and retains divergent copies. It never modifies source history or authentication files.
+10. No telemetry, token exports, automated quota rotation, remote configuration, runtime package downloads, or dynamic code evaluation is included.
+
+## Known limits
+
+- Windows ACLs permit the current user, SYSTEM and Administrators. Existing inherited and explicit broad grants are replaced. File `chmod` alone would be insufficient on Windows; an ACL-update failure aborts creation.
+- SecretStorage depends on VS Code/platform key storage. Do not assume stronger guarantees than that platform provides.
+- Crash recovery and exceptional shutdown can retain plaintext runtime or login caches. Diagnostics assists recovery; backups of the home may include those caches.
+- Shared histories intentionally cross the selected accounts' local visibility boundary. Cloud ownership, attachments, managed workspace policy, and model access are not transferred.
+- SQLite and JSONL history are evolving private implementation details. Backups cannot make an unsupported schema compatible. Paginated-only history migration is deliberately not attempted.
+- `chatgpt.cliExecutable` is a development hook. A version string is a compatibility check, not proof that an executable is genuine. Use a trusted official installation.
+- One managed local VS Code window is supported. Other native Codex processes must be closed at startup/import. Starting unmanaged clients later can violate this operational assumption.
+- Finish background commands before switching. The bridge observes active turns, requests and approvals; detached jobs outside that lifecycle are not guaranteed to survive a backend reload.
+- No release can promise that two paid accounts are permitted on a device or combine their quotas. Service restrictions remain enforced by OpenAI.
+
+## Reporting
+
+Use GitHub's private vulnerability reporting when enabled on this repository. Do not put credentials, `auth.json`, full Codex homes, private transcripts, capability nonces, or raw native protocol logs in public issues. If private reporting is unavailable, open a minimal issue asking for a private reporting channel without exploit details or account data.
+
+## Review checklist
+
+Review every change to credential caching, SecretStorage keys, directory ACLs, process lifecycle, generated launcher quoting, IPC authentication, and import reconciliation. Run syntax/policy checks and tests. Inspect the packaged VSIX source and compare its published SHA-256. Never test with committed real tokens.

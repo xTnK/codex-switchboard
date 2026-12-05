@@ -1,0 +1,53 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { spawn } = require('node:child_process');
+const readline = require('node:readline');
+const { temporary, auth } = require('./helpers');
+const { writeJson, readJson, privateDirectory } = require('../src/files');
+const { prepareHome } = require('../src/home');
+const { control } = require('../src/transport');
+
+test('real bridge subprocess refuses mid-turn switches, preserves refresh and exits on idle stop', { timeout: 20000 }, async t => {
+  const root = temporary(t), shared = path.join(root, 'shared'); fs.mkdirSync(shared);
+  const home = privateDirectory(path.join(shared, '.switchboard-runtime', 'dummy'));
+  prepareHome(home, shared); fs.writeFileSync(path.join(home, 'auth.json'), auth());
+  fs.writeFileSync(path.join(shared, 'auth.json'), auth('original'));
+  writeJson(path.join(root, 'launch.json'), { cli: process.execPath, shared });
+  writeJson(path.join(root, 'runtime.json'), { state: 'prepared', home, profileId: 'dummy', nonce: crypto.randomBytes(32).toString('hex') });
+  const script = 'require(process.argv[1]).run(process.argv[2],process.argv.slice(3),{skipProcessCheck:true}).then(c=>{process.exitCode=c}).catch(e=>{process.stderr.write(e.message);process.exitCode=1})';
+  const bridge = spawn(process.execPath, ['-e', script, path.resolve('src/bridge.js'), root, path.resolve('test/fixtures/fake-cli.js'), 'app-server'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+  let errors = ''; bridge.stderr.on('data', b => { errors += b; });
+  t.after(() => { if (bridge.exitCode === null) bridge.kill(); });
+  const exit = new Promise(resolve => bridge.once('exit', resolve));
+  const requests = new Map(); let serial = 0;
+  const reader = readline.createInterface({ input: bridge.stdout });
+  reader.on('line', line => { const m = JSON.parse(line); if (requests.has(m.id)) { requests.get(m.id)(m); requests.delete(m.id); } });
+  const call = (method, params = {}) => new Promise(resolve => { const id = ++serial; requests.set(id, resolve); bridge.stdin.write(`${JSON.stringify({ id, method, params })}\n`); });
+  let record;
+  for (let i = 0; i < 100; i++) {
+    record = readJson(path.join(root, 'runtime.json'));
+    if (record.state === 'running') break;
+    if (bridge.exitCode !== null) assert.fail(errors);
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  assert.equal(record.state, 'running', errors);
+  await call('initialize'); await call('test/start');
+  assert.equal((await control(record, 'stop')).busy, true);
+  await call('test/complete'); await call('test/refresh');
+  const list = await call('thread/list', { currentAccountOnly: true, archived: true, modelProviders: ['openai'] });
+  assert.deepEqual(list.result.observed, { currentAccountOnly: false, archived: true, modelProviders: ['openai'] });
+  await call('config/value/write', { keyPath: 'model', value: 'synthetic-value', mergeStrategy: 'replace' });
+  assert.equal(fs.readFileSync(path.join(shared, 'config.toml'), 'utf8'), 'model="synthetic-value"\n');
+  assert.equal(fs.readFileSync(path.join(home, 'config.toml'), 'utf8'), 'model="synthetic-value"\n');
+  const denied = await call('account/logout'); assert.ok(denied.error);
+  const stopped = await control(record, 'stop'); assert.equal(stopped.stopped, true);
+  assert.equal(await exit, 0, errors);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(home, 'auth.json'), 'utf8')).tokens.refresh_token, 'dummy-refreshed');
+  assert.equal(fs.readFileSync(path.join(shared, 'auth.json'), 'utf8'), auth('original'));
+  assert.equal(readJson(path.join(root, 'runtime.json')).state, 'exited');
+  assert.equal(fs.existsSync(path.join(root, 'backend.lock')), false);
+});

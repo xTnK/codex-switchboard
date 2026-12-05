@@ -1,0 +1,49 @@
+{
+  "name": "codex-switchboard",
+  "displayName": "Codex Switchboard",
+  "description": "Local account switching for Codex with OS-backed credential storage and shared conversation history.",
+  "version": "0.1.0",
+  "publisher": "xTnK",
+  "license": "MIT",
+  "engines": { "vscode": "^1.96.0", "node": ">=20" },
+  "categories": ["Other"],
+  "keywords": ["codex", "accounts", "privacy", "history"],
+  "repository": { "type": "git", "url": "https://github.com/xTnK/codex-switchboard.git" },
+  "bugs": { "url": "https://github.com/xTnK/codex-switchboard/issues" },
+  "homepage": "https://github.com/xTnK/codex-switchboard#readme",
+  "main": "./src/extension.js",
+  "extensionKind": ["ui"],
+  "capabilities": { "untrustedWorkspaces": { "supported": false }, "virtualWorkspaces": false },
+  "activationEvents": ["onStartupFinished"],
+  "contributes": {
+    "commands": [
+      { "command": "codexSwitchboard.addAccount", "title": "Codex Switchboard: Add Account (Browser Login)" },
+      { "command": "codexSwitchboard.importAccount", "title": "Codex Switchboard: Save Existing Codex Sign-in" },
+      { "command": "codexSwitchboard.switchAccount", "title": "Codex Switchboard: Switch Account" },
+      { "command": "codexSwitchboard.removeAccount", "title": "Codex Switchboard: Remove Saved Account" },
+      { "command": "codexSwitchboard.enable", "title": "Codex Switchboard: Enable Integration" },
+      { "command": "codexSwitchboard.disable", "title": "Codex Switchboard: Disable Integration" },
+      { "command": "codexSwitchboard.importHistory", "title": "Codex Switchboard: Import Conversation History" },
+      { "command": "codexSwitchboard.diagnostics", "title": "Codex Switchboard: Show Diagnostics" }
+    ],
+    "configuration": {
+      "title": "Codex Switchboard",
+      "properties": {
+        "codexSwitchboard.cliPath": {
+          "type": "string", "default": "", "scope": "machine", "restricted": true,
+          "description": "Optional absolute path to the official Codex native executable. Normally detected from openai.chatgpt. No shell scripts."
+        },
+        "codexSwitchboard.sharedHome": {
+          "type": "string", "default": "", "scope": "machine", "restricted": true,
+          "description": "Canonical Codex home containing shared conversations. Defaults to CODEX_HOME or ~/.codex. Change only with integration disabled."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "test": "node scripts/test.js",
+    "check": "node scripts/check.js",
+    "package": "python scripts/package.py",
+    "verify:codex": "node scripts/verify-codex.js"
+  }
+}

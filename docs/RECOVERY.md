@@ -1,0 +1,33 @@
+# Recovery
+
+Start with **Codex Switchboard: Show Diagnostics**. It reports operational state without tokens, account emails, prompts, or environment variables.
+
+## Exited runtime
+
+Choose **Recover** after the launcher has exited. Switchboard validates the runtime's profile identity, saves the final credential cache to SecretStorage, then removes the owned runtime directory and its stale lock. If storage fails or the identity differs, the cache is retained. Sign in again if credentials were already invalidated; an old refresh token cannot be repaired locally.
+
+## Interrupted indexing
+
+Close the owned indexing process if it is still running. Diagnostics offers **Recover indexing** after the child exits. This runtime is credential-free; unexpected credential caches are retained for manual inspection. Then use **Switch Account** to prepare a fresh backend, or retry history import.
+
+A PID in a lock is checked before recovery. Locks owned by a live unrelated process are not automatically broken. Diagnostics can recover an operation lock after its process has exited. A running process that has become unresponsive is not killed by the extension; close its window normally.
+
+## Incomplete history import
+
+Each import has `.switchboard-imports/<batch UUID>/manifest.json`:
+
+- `files` records target paths, original backups, before/after hashes and whether the transcript copy completed.
+- `conflicts` records divergent incoming copies preserved outside active history.
+- `indexing` is `pending`, `incomplete`, or `complete`.
+
+Imports are incremental; earlier copied conversations are not silently removed if a later one fails. Run the import again to retry native indexing. No raw SQLite rollback is performed.
+
+For manual restoration, close all Codex clients and make a separate backup of the entire shared home first. Locate a thread by its UUID because native archive/unarchive can move its rollout. Compare its current content with `afterHash`; if it changed since import, keep both versions and do not overwrite it. Only restore a `before` backup when the current transcript is still the exact imported version and you intentionally want to undo that extension. Codex owns the index; let the official client rebuild/resume after restoration. Ask for help without attaching private transcripts if the schema cannot be read.
+
+## Orphaned browser-login directory
+
+An interrupted Add Account operation can leave a directory under the extension's private `logins/` folder. After the login terminal and Codex process have exited, remove that one directory if you intend to discard the unfinished sign-in. If the account was not successfully saved, complete a fresh official login. No account is added merely because a browser sign-in cache exists.
+
+## Restore the official extension
+
+Prefer **Disable Integration**, which saves credentials and restores the previous global executable setting. If Switchboard cannot activate, remove its own `chatgpt.cliExecutable` override from VS Code user settings and reload. Your original shared `auth.json` remains, but can need reauthentication if its copied refresh token became stale.

@@ -1,0 +1,10 @@
+node_modules/
+dist/
+*.vsix
+coverage/
+.DS_Store
+auth.json
+*.sqlite*
+*.jsonl
+.env*
+!test/fixtures/
