@@ -17,4 +17,16 @@ async function codexProcesses() {
     .filter(m => m && /(?:^|\/)codex(?:\.exe)?$/.test(m[2])).map(m => Number(m[1]));
 }
 
-module.exports = { codexProcesses };
+async function parentPid(pid) {
+  if (!Number.isSafeInteger(pid) || pid < 1) throw new Error('Could not identify the launcher parent process.');
+  let stdout;
+  if (process.platform === 'win32') {
+    const script = `$ErrorActionPreference="Stop"; [void][System.Reflection.Assembly]::LoadWithPartialName("System.Management"); $searcher=[System.Management.ManagementObjectSearcher]::new("SELECT ParentProcessId FROM Win32_Process WHERE ProcessId=${pid}"); foreach($p in $searcher.Get()){[Console]::WriteLine($p.ParentProcessId)}; $searcher.Dispose()`;
+    ({ stdout } = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true, timeout: 15000 }));
+  } else ({ stdout } = await run('ps', ['-p', String(pid), '-o', 'ppid='], { timeout: 15000 }));
+  const result = Number(stdout.trim());
+  if (!Number.isSafeInteger(result) || result < 1) throw new Error('Could not identify the launcher parent process.');
+  return result;
+}
+
+module.exports = { codexProcesses, parentPid };

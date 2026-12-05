@@ -14,6 +14,7 @@ const { control } = require('./transport');
 const { codexProcesses } = require('./processes');
 const { planImport, applyImport, planSignature } = require('./history');
 const { Rpc } = require('./rpc');
+const { failureReason } = require('./failures');
 const runFile = promisify(execFile);
 let controller;
 
@@ -143,15 +144,13 @@ class Controller {
   }
   async recover() {
     const record = this.checkedRecord(); if (!record) return;
-    if (record.state !== 'exited' && alive(record.pid)) throw new Error('Another managed Codex backend is still running. Close its window before recovering.');
+    if (alive(record.pid)) throw new Error('Another managed Codex backend is still running. Close its window before recovering.');
+    const lock = path.join(this.root, 'backend.lock');
+    if (fs.existsSync(lock) && alive(readJson(lock).pid)) throw new Error('Backend lock still belongs to a running process.');
     await this.persist(record); // Do not delete a refreshed token until the vault write succeeds.
     removeOwnedDirectory(path.join(this.shared(), '.switchboard-runtime'), record.home);
     fs.unlinkSync(path.join(this.root, 'runtime.json'));
-    const lock = path.join(this.root, 'backend.lock');
-    if (fs.existsSync(lock)) {
-      if (alive(readJson(lock).pid)) throw new Error('Backend lock still belongs to a running process.');
-      fs.unlinkSync(lock);
-    }
+    if (fs.existsSync(lock)) fs.unlinkSync(lock);
     this.lastAuthHash = '';
   }
   async stop() {
@@ -205,9 +204,12 @@ class Controller {
     const previous = config.inspect('cliExecutable');
     await this.context.globalState.update('previousCli', { present: previous?.globalValue !== undefined, value: previous?.globalValue ?? null });
     await this.context.globalState.update('launcher', launcher);
-    await config.update('cliExecutable', launcher, vscode.ConfigurationTarget.Global);
-    await this.context.globalState.update('enabled', true);
     await this.context.globalState.update('selected', selected);
+    // Codex reacts to cliExecutable changes immediately. Commit the handoff
+    // state first so a new host cannot recover it as a disabled integration.
+    await this.context.globalState.update('enabled', true);
+    try { await config.update('cliExecutable', launcher, vscode.ConfigurationTarget.Global); }
+    catch (error) { await this.context.globalState.update('enabled', false); throw error; }
     this.reloadRequested = true;
   }
   async switchAccount() {
@@ -293,7 +295,8 @@ class Controller {
     if (this.context.globalState.get('enabled')) { await this.prepare(selected); this.reloadRequested = true; }
   }
   async diagnostics() {
-    const record = this.checkedRecord();
+    let record, validation;
+    try { record = this.checkedRecord(); } catch (error) { validation = failureReason(error); }
     const lockFile = path.join(this.root, 'operation.lock');
     if (fs.existsSync(lockFile) && !alive(readJson(lockFile).pid)) fs.unlinkSync(lockFile);
     const exited = record && (record.state === 'exited' || !alive(record.pid));
@@ -301,6 +304,8 @@ class Controller {
       '# Codex Switchboard diagnostics', '',
       `Integration: ${this.context.globalState.get('enabled') ? 'enabled' : 'disabled'}`,
       `Saved accounts: ${this.vault.list().length}`,
+      `Startup: ${this.startupFailure || 'No startup failure recorded in this host.'}`,
+      `Runtime validation: ${validation || 'passed'}`,
       `Runtime: ${record ? exited ? 'exited; recoverable' : record.state : 'none'}`,
       `Shared home: ${this.shared()}`,
       'Credentials: VS Code SecretStorage; official Codex uses a protected runtime auth.json.',
@@ -332,7 +337,7 @@ class Controller {
     privateDirectory(this.root);
     // On reload, preserve refreshed credentials before preparing the same profile.
     let record = this.checkedRecord();
-    if (record && record.ownerPid !== process.pid && !alive(record.ownerPid) && alive(record.pid)) {
+    if (record && (record.state === 'exited' || record.ownerPid !== process.pid && !alive(record.ownerPid)) && alive(record.pid)) {
       for (let i = 0; i < 100 && alive(record.pid); i++) await new Promise(resolve => setTimeout(resolve, 50));
       record = this.checkedRecord();
       if (alive(record.pid)) throw new Error('The previous launcher is still exiting. Use Switch Account or Diagnostics to recover after it finishes.');
@@ -361,8 +366,12 @@ async function activate(context) {
   for (const [name, method] of Object.entries(commands)) context.subscriptions.push(vscode.commands.registerCommand(`codexSwitchboard.${name}`, () => controller.exclusive(() => controller[method]()).catch(error => vscode.window.showErrorMessage(error.message))));
   context.subscriptions.push(vscode.commands.registerCommand('codexSwitchboard.diagnostics', () => controller.diagnostics().catch(() => vscode.window.showErrorMessage('Diagnostics could not read valid Switchboard state. No credentials were changed.'))));
   try { await controller.activate(); }
-  catch { vscode.window.showErrorMessage('Codex Switchboard needs recovery. Run Show Diagnostics. No saved account was overwritten.'); }
-  return { version: '0.1.0' };
+  catch (error) {
+    controller.startupFailure = failureReason(error);
+    controller.updateStatus();
+    vscode.window.showErrorMessage(`Codex Switchboard could not start: ${controller.startupFailure} Run Show Diagnostics.`);
+  }
+  return { version: '0.1.1' };
 }
 async function deactivate() { if (controller) { try { await controller.dispose(); } catch {} } }
 module.exports = { activate, deactivate, Controller };

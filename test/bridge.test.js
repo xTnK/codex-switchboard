@@ -18,7 +18,7 @@ test('real bridge subprocess refuses mid-turn switches, preserves refresh and ex
   fs.writeFileSync(path.join(shared, 'auth.json'), auth('original'));
   writeJson(path.join(root, 'launch.json'), { cli: process.execPath, shared });
   writeJson(path.join(root, 'runtime.json'), { state: 'prepared', home, profileId: 'dummy', nonce: crypto.randomBytes(32).toString('hex') });
-  const script = 'require(process.argv[1]).run(process.argv[2],process.argv.slice(3),{skipProcessCheck:true}).then(c=>{process.exitCode=c}).catch(e=>{process.stderr.write(e.message);process.exitCode=1})';
+  const script = 'require(process.argv[1]).run(process.argv[2],process.argv.slice(3),{skipProcessCheck:true,ownerPid:process.ppid}).then(c=>{process.exitCode=c}).catch(e=>{process.stderr.write(e.message);process.exitCode=1})';
   const bridge = spawn(process.execPath, ['-e', script, path.resolve('src/bridge.js'), root, path.resolve('test/fixtures/fake-cli.js'), 'app-server'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
   let errors = ''; bridge.stderr.on('data', b => { errors += b; });
   t.after(() => { if (bridge.exitCode === null) bridge.kill(); });
@@ -35,6 +35,7 @@ test('real bridge subprocess refuses mid-turn switches, preserves refresh and ex
     await new Promise(resolve => setTimeout(resolve, 50));
   }
   assert.equal(record.state, 'running', errors);
+  assert.equal(record.ownerPid, process.pid);
   await call('initialize'); await call('test/start');
   assert.equal((await control(record, 'stop')).busy, true);
   await call('test/complete'); await call('test/refresh');

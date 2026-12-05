@@ -10,11 +10,14 @@ const { readJson, atomicWrite } = require('../src/files');
 function setup(t) {
   const root = temporary(t), shared = path.join(root, 'shared'), stateRoot = path.join(root, 'extension-state');
   fs.mkdirSync(shared); fs.mkdirSync(stateRoot);
-  const s = storage(), calls = [];
+  const s = storage(), calls = [], settingsWrites = [], values = new Map([['sharedHome', shared]]);
   const vscode = {
     StatusBarAlignment: { Right: 1 }, ConfigurationTarget: { Global: 1 },
-    workspace: { isTrusted: true, getConfiguration() { return { inspect(key) { return { globalValue: key === 'sharedHome' ? shared : undefined }; } }; } },
-    window: { createStatusBarItem() { return { show() {}, dispose() {} }; }, showInformationMessage() {} },
+    workspace: { isTrusted: true, getConfiguration() { return {
+      inspect(key) { return { globalValue: values.get(key) }; },
+      async update(key, value) { settingsWrites.push({ key, value, enabled: s.state.get('enabled') }); values.set(key, value); },
+    }; } },
+    window: { createStatusBarItem() { return { show() {}, dispose() {} }; }, showInformationMessage() {}, async showWarningMessage() { return 'Enable and reload'; } },
     commands: { async executeCommand(name) { calls.push(name); } },
   };
   const previous = Module._load;
@@ -26,7 +29,7 @@ function setup(t) {
   } finally { Module._load = previous; }
   const context = { globalStorageUri: { fsPath: stateRoot }, globalState: s.state, secrets: s.secrets, subscriptions: [], extensionPath: path.resolve('.') };
   const c = new Controller(context); c.cli = async () => process.execPath;
-  return { c, s, calls, shared, stateRoot };
+  return { c, s, calls, shared, stateRoot, settingsWrites };
 }
 
 test('A to B switch saves latest A token, prepares B, preserves shared history and reloads', async t => {
@@ -48,6 +51,45 @@ test('A to B switch saves latest A token, prepares B, preserves shared history a
   assert.deepEqual(calls, ['workbench.action.reloadWindow']);
   assert.equal(fs.existsSync(path.join(c.root, 'operation.lock')), false);
   await c.recover();
+});
+
+test('enable commits integration state before the native executable setting changes', async t => {
+  const { c, s, settingsWrites, calls } = setup(t);
+  const first = await c.vault.add('A', auth());
+  await s.state.update('selected', first.id);
+  await c.exclusive(() => c.enable());
+  assert.equal(settingsWrites.length, 1);
+  assert.equal(settingsWrites[0].key, 'cliExecutable');
+  assert.equal(settingsWrites[0].enabled, true);
+  assert.equal(fs.existsSync(path.join(c.root, 'operation.lock')), false);
+  assert.deepEqual(calls, ['workbench.action.reloadWindow']);
+  await c.recover();
+});
+
+test('activation accepts a new backend already bound to this extension host', async t => {
+  const { c, s, stateRoot } = setup(t);
+  const first = await c.vault.add('A', auth()); await s.state.update('selected', first.id);
+  const record = await c.prepare(first.id);
+  atomicWrite(path.join(stateRoot, 'runtime.json'), JSON.stringify({ ...record, state: 'running', ownerPid: process.pid, pid: process.ppid }));
+  try { await c.activate(); assert.equal(c.checkedRecord().ownerPid, process.pid); }
+  finally { await c.dispose(); }
+  atomicWrite(path.join(stateRoot, 'runtime.json'), JSON.stringify({ ...record, state: 'exited', pid: 0 }));
+  await c.recover();
+});
+
+test('recovery does not delete metadata or credentials while a launcher lock is live', async t => {
+  const { c, stateRoot } = setup(t), first = await c.vault.add('A', auth());
+  const record = await c.prepare(first.id);
+  atomicWrite(path.join(stateRoot, 'runtime.json'), JSON.stringify({ ...record, state: 'exited', pid: process.pid }));
+  atomicWrite(path.join(stateRoot, 'backend.lock'), JSON.stringify({ pid: process.pid, token: 'dummy-lock' }));
+  await assert.rejects(c.recover(), /still running/);
+  assert.equal(fs.existsSync(path.join(record.home, 'auth.json')), true);
+  assert.equal(fs.existsSync(path.join(stateRoot, 'runtime.json')), true);
+  atomicWrite(path.join(stateRoot, 'runtime.json'), JSON.stringify({ ...record, state: 'exited', pid: 0 }));
+  await assert.rejects(c.recover(), /lock still belongs/);
+  assert.equal(fs.existsSync(path.join(record.home, 'auth.json')), true);
+  assert.equal(fs.existsSync(path.join(stateRoot, 'runtime.json')), true);
+  fs.unlinkSync(path.join(stateRoot, 'backend.lock')); await c.recover();
 });
 test('SecretStorage failure prevents runtime cleanup, preserving the freshest token', async t => {
   const { c } = setup(t), first = await c.vault.add('A', auth());

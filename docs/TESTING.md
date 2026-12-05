@@ -8,6 +8,8 @@
 
 `node scripts/verify-codex.js <absolute executable>` uses a temporary unauthenticated Codex home with external traffic directed to a denied localhost proxy. It checks the real native protocol without starting model turns. On Windows the expected validated baseline is official extension **26.1120.41243**, Codex CLI **0.171.0-alpha.13.2**. A passing protocol test does not establish browser-OAuth or real-account compatibility.
 
+`node scripts/verify-launcher.js <absolute Codex executable> <absolute Code executable>` additionally covers the complete compiled Windows launcher → Electron/Node bridge → official native backend chain. It expects initialize/account/config replies before stdin EOF and verifies the backend's actual launching-host PID. Only the temporary harness skips the unrelated-Codex-process scan, so it can run alongside an existing user session. It never changes production configuration or uses real credentials.
+
 `python scripts/package.py` builds a deterministic VSIX. Re-run it and compare the SHA-256, inspect the archive allowlist, and install it into an isolated VS Code profile before using real accounts.
 
 `integration/vscode-host.js` exports a VS Code extension-host test entrypoint. Launch desktop VS Code with an empty `--user-data-dir`, an empty `--extensions-dir`, this repository as `--extensionDevelopmentPath`, and that file as `--extensionTestsPath`. It verifies activation, command registration, diagnostics and that activation alone does not change `chatgpt.cliExecutable`. Never point this test at your working profile.

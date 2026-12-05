@@ -2,7 +2,7 @@
 
 A small, dependency-free VS Code companion for switching your own Codex accounts while retaining one local conversation history.
 
-**Status: experimental v0.1.0.** Automated tests and an offline protocol smoke test are included. Browser login and continuing a real conversation across two subscribed accounts still need a manual acceptance test. This is independent software, not an OpenAI product or endorsement.
+**Status: experimental v0.1.1.** Automated tests and offline protocol/interactive-launcher smoke tests are included. Browser login and continuing a real conversation across two subscribed accounts still need a manual acceptance test. This is independent software, not an OpenAI product or endorsement.
 
 ## What it does
 
@@ -20,7 +20,7 @@ There are **no runtime or development npm dependencies**, extension-authored out
 
 Requires desktop VS Code 1.96+, the official OpenAI Codex extension, and an available VS Code SecretStorage backend. The default supported setup is a **single local VS Code window on native Windows**. The same source includes macOS/Linux paths and CI coverage, but their real Codex integrations are not manually certified. Remote SSH/WSL/containers, the Codex desktop app, and simultaneous unmanaged CLI clients are outside v0.1 support.
 
-1. Download `codex-switchboard-0.1.0.vsix` and its SHA-256 file from [Releases](https://github.com/xTnK/codex-switchboard/releases), or build the package yourself.
+1. Download `codex-switchboard-0.1.1.vsix` and its SHA-256 file from [Releases](https://github.com/xTnK/codex-switchboard/releases), or build the package yourself.
 2. In VS Code, run **Extensions: Install from VSIX** and select the package. Installation alone does not replace your Codex executable or import credentials.
 3. Run **Codex Switchboard: Add Account (Browser Login)** for each account. Give each a nickname and complete the official browser sign-in. A temporary terminal runs only `codex login`.
 4. Finish current Codex work and close other Codex clients/backends. Keep the VS Code window containing Switchboard open; its original backend exits normally during the reload.
@@ -97,6 +97,14 @@ node scripts/verify-codex.js /absolute/path/to/codex
 ```
 
 It checks native initialization, imported-thread resume, shared index visibility, archive, unarchive and re-resume, without model turns. See [manual acceptance tests](docs/TESTING.md) for the real-account checks that remain necessary.
+
+The full interactive launcher check keeps stdin open while verifying native JSON-RPC replies and host ownership:
+
+```sh
+node scripts/verify-launcher.js /absolute/path/to/codex /absolute/path/to/Code
+```
+
+Upgrading from 0.1.0 preserves account profiles. Disable integration if it is stuck, install the new VSIX, reload VS Code, then enable integration again to build the corrected Windows launcher.
 
 ## Source review
 

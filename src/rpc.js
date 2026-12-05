@@ -43,7 +43,7 @@ class Rpc {
     });
   }
   async initialize() {
-    await this.call('initialize', { clientInfo: { name: 'codex_switchboard', title: 'Codex Switchboard', version: '0.1.0' }, capabilities: { experimentalApi: true } });
+    await this.call('initialize', { clientInfo: { name: 'codex_switchboard', title: 'Codex Switchboard', version: '0.1.1' }, capabilities: { experimentalApi: true } });
     this.child.stdin.write(`${JSON.stringify({ method: 'initialized', params: {} })}\n`);
   }
   async close() {

@@ -6,7 +6,7 @@ const { spawn } = require('node:child_process');
 const { readJson, writeJson, acquireLock, inside, privateDirectory } = require('./files');
 const { endpoint, authorized } = require('./transport');
 const { codexArgs, syncConfig } = require('./home');
-const { codexProcesses } = require('./processes');
+const { codexProcesses, parentPid } = require('./processes');
 
 class Activity {
   constructor() { this.pending = new Map(); this.serverRequests = new Set(); this.active = new Set(); this.unsafe = false; }
@@ -71,11 +71,17 @@ async function run(root, args, options = {}) {
   const pendingConfig = new Set();
   const close = () => {
     if (finalized) return; finalized = true;
-    record.state = 'exited'; writeJson(path.join(root, 'runtime.json'), record);
+    const latest = readJson(path.join(root, 'runtime.json'));
+    if (latest.runId === record.runId) writeJson(path.join(root, 'runtime.json'), { ...latest, pid: record.pid, state: 'exited' });
     release();
     if (process.platform !== 'win32') { try { fs.unlinkSync(record.endpoint); } catch {} }
   };
   try {
+    // prepare() ran in the PREVIOUS extension host before its window reloaded.
+    // Bind the newly launched backend to its actual current host, not that dead
+    // preparer's PID. Windows has one additional native-launcher parent hop.
+    record.ownerPid = options.ownerPid ?? (process.platform === 'win32' ? await parentPid(process.ppid) : process.ppid);
+    writeJson(path.join(root, 'runtime.json'), record);
     if (process.platform !== 'win32') privateDirectory(path.dirname(record.endpoint));
     if (!options.skipProcessCheck) {
       let other = await codexProcesses();
