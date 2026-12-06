@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.2 — 2026-12-06
+
+- Restore the saved last-selected account automatically when VS Code opens with missing runtime metadata.
+- Replace a stale prepared account with the saved selection rather than launching whichever cached runtime remains.
+- Wait for the previous extension host and launcher to finish their handoff before checking single-window ownership.
+- Recover an exited backend lease when recreating a missing runtime; never materialize credentials while integration is disabled.
+- Add regression coverage with Second listed first and Main saved as the last-selected account.
+
 ## 0.1.1 — 2026-12-05
 
 - Fix Windows launcher buffering that prevented interactive app-server initialization until stdin closed.

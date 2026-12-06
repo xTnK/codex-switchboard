@@ -2,7 +2,7 @@
 
 A small, dependency-free VS Code companion for switching your own Codex accounts while retaining one local conversation history.
 
-**Status: experimental v0.1.1.** Automated tests and offline protocol/interactive-launcher smoke tests are included. Browser login and continuing a real conversation across two subscribed accounts still need a manual acceptance test. This is independent software, not an OpenAI product or endorsement.
+**Status: experimental v0.1.2.** Automated tests and offline protocol/interactive-launcher smoke tests are included. Browser login and continuing a real conversation across two subscribed accounts still need a manual acceptance test. This is independent software, not an OpenAI product or endorsement.
 
 ## What it does
 
@@ -20,7 +20,7 @@ There are **no runtime or development npm dependencies**, extension-authored out
 
 Requires desktop VS Code 1.96+, the official OpenAI Codex extension, and an available VS Code SecretStorage backend. The default supported setup is a **single local VS Code window on native Windows**. The same source includes macOS/Linux paths and CI coverage, but their real Codex integrations are not manually certified. Remote SSH/WSL/containers, the Codex desktop app, and simultaneous unmanaged CLI clients are outside v0.1 support.
 
-1. Download `codex-switchboard-0.1.1.vsix` and its SHA-256 file from [Releases](https://github.com/xTnK/codex-switchboard/releases), or build the package yourself.
+1. Download `codex-switchboard-0.1.2.vsix` and its SHA-256 file from [Releases](https://github.com/xTnK/codex-switchboard/releases), or build the package yourself.
 2. In VS Code, run **Extensions: Install from VSIX** and select the package. Installation alone does not replace your Codex executable or import credentials.
 3. Run **Codex Switchboard: Add Account (Browser Login)** for each account. Give each a nickname and complete the official browser sign-in. A temporary terminal runs only `codex login`.
 4. Finish current Codex work and close other Codex clients/backends. Keep the VS Code window containing Switchboard open; its original backend exits normally during the reload.
@@ -28,6 +28,8 @@ Requires desktop VS Code 1.96+, the official OpenAI Codex extension, and an avai
 6. Use the account label in the status bar or **Codex Switchboard: Switch Account**. The switch waits for work to finish and reloads the window; open a conversation from Codex history if its tab is not restored automatically.
 
 Finish detached/background commands before switching; their lifetime is not guaranteed across a backend reload.
+
+Startup restores the last account you selected, including when a runtime cache needs to be recreated. It does not automatically choose another account based on subscription or quota. A stale cached selection is reconciled with the saved choice. If the saved profile is missing, choose an account explicitly rather than silently falling back to another one.
 
 An optional **Save Existing Codex Sign-in** command reads the existing file-based `auth.json` into SecretStorage. It cannot import an OS-keyring-only sign-in. Browser login is preferred: reusing a copied refresh token concurrently in the original client can invalidate one of the copies. Disabling integration leaves the original `auth.json` untouched; the original client may require a fresh sign-in if its token became stale.
 

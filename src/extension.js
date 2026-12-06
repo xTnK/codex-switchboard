@@ -38,6 +38,24 @@ class Controller {
     if (record?.ownerPid && record.ownerPid !== process.pid && alive(record.ownerPid)) throw new Error('Another VS Code window owns this account runtime. Use Switchboard in that window. Version 0.1 supports one managed window.');
     return record;
   }
+  async startupRecord(timeoutMs = 15000) {
+    const deadline = Date.now() + timeoutMs;
+    while (true) {
+      const record = this.record();
+      const lockFile = path.join(this.root, 'backend.lock');
+      const lease = fs.existsSync(lockFile) ? readJson(lockFile) : undefined;
+      const previousOwner = record?.ownerPid && record.ownerPid !== process.pid;
+      const waitingOwner = previousOwner && alive(record.ownerPid);
+      const waitingExit = record && alive(record.pid) && (record.state === 'exited' || previousOwner);
+      const waitingClaim = record?.state === 'starting' || (!record || record.state === 'prepared') && alive(lease?.pid);
+      if (!waitingOwner && !waitingExit && !waitingClaim) return this.checkedRecord();
+      if (Date.now() >= deadline) {
+        if (waitingOwner) return this.checkedRecord(); // Preserve the other window's ownership error.
+        throw new Error('The previous launcher is still exiting. Use Switch Account or Diagnostics to recover after it finishes.');
+      }
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  }
   updateStatus() {
     const profile = this.vault.list().find(p => p.id === this.context.globalState.get('selected'));
     const enabled = this.context.globalState.get('enabled', false);
@@ -178,6 +196,11 @@ class Controller {
     });
   }
   async prepare(profileId) {
+    const lock = path.join(this.root, 'backend.lock');
+    if (fs.existsSync(lock)) {
+      if (alive(readJson(lock).pid)) throw new Error('Backend lock still belongs to a running process.');
+      fs.unlinkSync(lock);
+    }
     const { text, artifacts } = await this.vault.get(profileId);
     const shared = this.shared(); fs.mkdirSync(shared, { recursive: true });
     const runtimeRoot = privateDirectory(path.join(shared, '.switchboard-runtime'));
@@ -335,20 +358,32 @@ class Controller {
   async activate() {
     if (!vscode.workspace.isTrusted) return;
     privateDirectory(this.root);
-    // On reload, preserve refreshed credentials before preparing the same profile.
-    let record = this.checkedRecord();
-    if (record && (record.state === 'exited' || record.ownerPid !== process.pid && !alive(record.ownerPid)) && alive(record.pid)) {
-      for (let i = 0; i < 100 && alive(record.pid); i++) await new Promise(resolve => setTimeout(resolve, 50));
-      record = this.checkedRecord();
-      if (alive(record.pid)) throw new Error('The previous launcher is still exiting. Use Switch Account or Diagnostics to recover after it finishes.');
-    }
-    if (record?.state === 'prepared' && record.ownerPid !== process.pid && !alive(record.ownerPid)) {
-      await this.exclusive(async () => { record.ownerPid = process.pid; writeJson(path.join(this.root, 'runtime.json'), record); });
-    }
-    if (record && (record.state === 'exited' || (!alive(record.pid) && record.state !== 'prepared'))) {
+    // The old host can still be shutting down when this one activates. Wait
+    // before applying the single-window ownership check or touching its cache.
+    let record = await this.startupRecord();
+    const enabled = this.context.globalState.get('enabled', false);
+    const selected = this.context.globalState.get('selected');
+    if (enabled && !this.vault.list().some(profile => profile.id === selected)) throw new Error('Saved sign-in is unavailable. Choose an account with Switch Account before starting Codex.');
+    const closed = record && (record.state === 'exited' || !alive(record.pid) && record.state !== 'prepared');
+    const mismatch = enabled && record && record.profileId !== selected;
+    const adoption = record?.state === 'prepared' && record.ownerPid !== process.pid;
+    if (closed || mismatch || adoption || enabled && !record) {
       await this.exclusive(async () => {
-        await this.recover();
-        if (this.context.globalState.get('enabled')) await this.prepare(this.context.globalState.get('selected'));
+        record = this.checkedRecord();
+        let reconnect = false;
+        if (record && enabled && record.profileId !== selected) {
+          reconnect = alive(record.pid);
+          await this.stop(); record = undefined;
+        } else if (record && (record.state === 'exited' || !alive(record.pid) && record.state !== 'prepared')) {
+          await this.recover(); record = undefined;
+        }
+        if (enabled && !record) await this.prepare(selected);
+        else if (record?.state === 'prepared' && record.ownerPid !== process.pid) {
+          writeJson(path.join(this.root, 'runtime.json'), { ...record, ownerPid: process.pid });
+        }
+        // A stale, already-running account needs a fresh frontend connection.
+        // Prepared/cold-start runtimes are picked up by the waiting launcher.
+        if (reconnect) this.reloadRequested = true;
       });
     }
     this.timer = setInterval(() => {
@@ -371,7 +406,7 @@ async function activate(context) {
     controller.updateStatus();
     vscode.window.showErrorMessage(`Codex Switchboard could not start: ${controller.startupFailure} Run Show Diagnostics.`);
   }
-  return { version: '0.1.1' };
+  return { version: '0.1.2' };
 }
 async function deactivate() { if (controller) { try { await controller.dispose(); } catch {} } }
 module.exports = { activate, deactivate, Controller };

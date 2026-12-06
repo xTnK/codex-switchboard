@@ -124,3 +124,74 @@ test('another live window cannot read or control a runtime it does not own', asy
   await c.recover();
   assert.equal(fs.existsSync(path.join(stateRoot, 'runtime.json')), false);
 });
+
+test('cold start prepares the last-selected account when runtime metadata is absent', async t => {
+  const { c, s } = setup(t);
+  await c.vault.add('Second', auth('second'));
+  const main = await c.vault.add('Main', auth('main'));
+  await s.state.update('selected', main.id); await s.state.update('enabled', true);
+  try {
+    await c.activate();
+    assert.equal(c.record()?.profileId, main.id);
+    assert.equal(fs.readFileSync(path.join(c.record().home, 'auth.json'), 'utf8'), auth('main'));
+    assert.equal(s.state.get('selected'), main.id);
+  } finally { await c.dispose(); if (c.record()) await c.recover(); }
+});
+
+test('startup replaces a stale prepared account with the saved last-selected account', async t => {
+  const { c, s } = setup(t);
+  const second = await c.vault.add('Second', auth('second'));
+  const main = await c.vault.add('Main', auth('main'));
+  const stale = await c.prepare(second.id);
+  await s.state.update('selected', main.id); await s.state.update('enabled', true);
+  try {
+    await c.activate();
+    assert.equal(c.record()?.profileId, main.id);
+    assert.equal(fs.existsSync(stale.home), false);
+  } finally { await c.dispose(); if (c.record()) await c.recover(); }
+});
+
+test('startup waits for a shutting-down host before recovering the selected account', async t => {
+  const { c, s, stateRoot } = setup(t);
+  const main = await c.vault.add('Main', auth('main'));
+  await s.state.update('selected', main.id); await s.state.update('enabled', true);
+  const old = await c.prepare(main.id);
+  atomicWrite(path.join(stateRoot, 'runtime.json'), JSON.stringify({ ...old, ownerPid: process.ppid, pid: process.ppid, state: 'running' }));
+  const handoff = setTimeout(() => atomicWrite(path.join(stateRoot, 'runtime.json'), JSON.stringify({ ...old, ownerPid: 0, pid: 0, state: 'exited' })), 100);
+  try {
+    await c.activate();
+    assert.equal(c.record().profileId, main.id);
+    assert.equal(c.record().state, 'prepared');
+    assert.notEqual(c.record().runId, old.runId);
+  } finally {
+    clearTimeout(handoff);
+    await c.dispose();
+    const record = c.record();
+    if (record) {
+      atomicWrite(path.join(stateRoot, 'runtime.json'), JSON.stringify({ ...record, ownerPid: process.pid, pid: 0, state: 'exited' }));
+      await c.recover();
+    }
+  }
+});
+
+test('disabled startup never materializes an account credential cache', async t => {
+  const { c, s } = setup(t);
+  const main = await c.vault.add('Main', auth('main'));
+  await s.state.update('selected', main.id); await s.state.update('enabled', false);
+  try { await c.activate(); assert.equal(c.record(), undefined); }
+  finally { await c.dispose(); }
+});
+
+test('missing runtime recovery removes only a backend lease whose process has exited', async t => {
+  const { c, s, stateRoot } = setup(t);
+  const main = await c.vault.add('Main', auth('main'));
+  await s.state.update('selected', main.id); await s.state.update('enabled', true);
+  const exited = require('node:child_process').spawnSync(process.execPath, ['-e', ''], { windowsHide: true });
+  assert.equal(exited.status, 0);
+  atomicWrite(path.join(stateRoot, 'backend.lock'), JSON.stringify({ pid: exited.pid, token: 'exited-test-process' }));
+  try {
+    await c.activate();
+    assert.equal(c.record().profileId, main.id);
+    assert.equal(fs.existsSync(path.join(stateRoot, 'backend.lock')), false);
+  } finally { await c.dispose(); if (c.record()) await c.recover(); }
+});
