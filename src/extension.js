@@ -18,6 +18,7 @@ const { failureReason } = require('./failures');
 const { SharedAuth } = require('./shared-auth');
 const { startBroker } = require('./broker');
 const { recoverViews } = require('./view-recovery');
+const { historyProtection } = require('./history-protection');
 const runFile = promisify(execFile);
 let controller;
 
@@ -317,10 +318,12 @@ class Controller {
     const folder = await vscode.window.showOpenDialog({ title: 'Select the other physical Codex home to import', canSelectFolders: true, canSelectFiles: false, canSelectMany: false });
     if (!folder?.length) return;
     fs.mkdirSync(this.shared(), { recursive: true });
-    let plan = planImport(folder[0].fsPath, this.shared());
+    const homes = [...new Set([folder[0].fsPath, this.shared(), fs.realpathSync(folder[0].fsPath), fs.realpathSync(this.shared())])];
+    let protection = await historyProtection(homes);
+    let plan = planImport(folder[0].fsPath, this.shared(), protection);
     const signature = planSignature(plan);
     const c = plan.counts;
-    const answer = await vscode.window.showWarningMessage(`Import ${c.create} conversations, extend ${c.extend}, skip ${c.duplicate + c.older}, preserve ${c.conflict} conflicts separately. ${c.unsupported} paginated/dependent histories and ${plan.invalid.length} invalid source files will be skipped. Close all other Codex clients first.`, { modal: true }, 'Import');
+    const answer = await vscode.window.showWarningMessage(`Import ${c.create} conversations, extend ${c.extend}, skip ${c.duplicate + c.older}, preserve ${c.conflict} conflicts separately. ${c.unsupported} paginated/dependent histories, ${plan.invalid.length} invalid source files, and ${plan.securitySkipped.length} recently flagged transcripts will be skipped. Close all other Codex clients first.`, { modal: true }, 'Import');
     if (answer !== 'Import') return;
     await this.stop();
     if ((await codexProcesses()).length) throw new Error('Another Codex process is running. Close it before importing history.');
@@ -329,23 +332,26 @@ class Controller {
     const release = acquireLock(path.join(this.root, 'backend.lock'));
     let rpc, imported, maintenanceHome, clean = true;
     try {
-      plan = planImport(folder[0].fsPath, this.shared());
+      protection = await historyProtection(homes);
+      plan = planImport(folder[0].fsPath, this.shared(), protection);
       // The refreshed preview must match the one the user accepted.
-      if (planSignature(plan) !== signature) throw new Error('History changed since the preview. Run the import again.');
+      if (planSignature(plan) !== signature) throw new Error('History or Windows Security status changed since the preview. Run the import again.');
       imported = applyImport(plan);
-      const runtimeRoot = privateDirectory(path.join(this.shared(), '.switchboard-runtime'));
-      maintenanceHome = privateDirectory(path.join(runtimeRoot, crypto.randomUUID()));
-      prepareHome(maintenanceHome, this.shared());
-      // Metadata indexing does not need account credentials or a live thread.
-      writeJson(path.join(this.root, 'maintenance.json'), { home: maintenanceHome, credentialFree: true, ownerPid: process.pid });
-      rpc = new Rpc(cli, maintenanceHome, this.shared());
-      writeJson(path.join(this.root, 'maintenance.json'), { home: maintenanceHome, credentialFree: true, ownerPid: process.pid, pid: rpc.child.pid });
-      await rpc.initialize();
       const ids = [...new Set(plan.items.filter(item => !['conflict', 'older', 'unsupported'].includes(item.action)).map(item => item.incoming.id))];
-      for (const id of ids) {
-        const item = plan.items.find(entry => entry.incoming.id === id);
-        await rpc.call('thread/read', { threadId: id });
-        if (item.archived && path.relative(this.shared(), item.target).split(path.sep)[0] !== 'archived_sessions') await rpc.call('thread/archive', { threadId: id });
+      if (ids.length) {
+        const runtimeRoot = privateDirectory(path.join(this.shared(), '.switchboard-runtime'));
+        maintenanceHome = privateDirectory(path.join(runtimeRoot, crypto.randomUUID()));
+        prepareHome(maintenanceHome, this.shared());
+        // No backend is needed if every transcript was excluded from indexing.
+        writeJson(path.join(this.root, 'maintenance.json'), { home: maintenanceHome, credentialFree: true, ownerPid: process.pid });
+        rpc = new Rpc(cli, maintenanceHome, this.shared());
+        writeJson(path.join(this.root, 'maintenance.json'), { home: maintenanceHome, credentialFree: true, ownerPid: process.pid, pid: rpc.child.pid });
+        await rpc.initialize();
+        for (const id of ids) {
+          const item = plan.items.find(entry => entry.incoming.id === id);
+          await rpc.call('thread/read', { threadId: id });
+          if (item.archived && path.relative(this.shared(), item.target).split(path.sep)[0] !== 'archived_sessions') await rpc.call('thread/archive', { threadId: id });
+        }
       }
       imported.journal.indexing = 'complete'; imported.persist();
     } catch (error) {
@@ -371,6 +377,9 @@ class Controller {
     const lockFile = path.join(this.root, 'operation.lock');
     if (fs.existsSync(lockFile) && !alive(readJson(lockFile).pid)) fs.unlinkSync(lockFile);
     const exited = record && (record.state === 'exited' || !alive(record.pid));
+    const homes = [this.shared()];
+    try { homes.push(fs.realpathSync(this.shared())); } catch { /* A new home need not exist yet. */ }
+    const protection = await historyProtection([...new Set(homes)]);
     const lines = [
       '# Codex Switchboard diagnostics', '',
       `Integration: ${this.context.globalState.get('enabled') ? 'enabled' : 'disabled'}`,
@@ -382,6 +391,14 @@ class Controller {
       'Credentials: encrypted saved profiles and encrypted original backup; official Codex uses its standard active auth.json in the stable home.',
       `Stable-home migration: ${this.upgradeRequired ? 'disable/re-enable required' : 'current'}`,
       `Startup view recovery: ${this.viewRecoveryResult || 'not completed in this host'}`,
+      `Windows Security event history: ${protection.status}`,
+      `Recently flagged transcript paths: ${protection.blockedPaths.size}`,
+      ...(protection.blockedPaths.size ? [
+        'Security software can remove a transcript while Codex is using it. This can break that chat without affecting the extension source or saved accounts.',
+        'Leave the detection protected and review Windows Security > Protection history. Start a new chat rather than continuing the flagged conversation.',
+        'History import skips recently flagged paths and thread IDs; it does not restore or sanitize them. A possible false positive needs review, not an exclusion.',
+      ] : []),
+      'Security checks read event metadata only; no transcript contents are read or uploaded. Unavailable event history does not mean clean.',
       'No token contents, email addresses, prompts, or environment variables are included.',
     ];
     await vscode.window.showTextDocument(await vscode.workspace.openTextDocument({ content: lines.join('\n'), language: 'markdown' }));
@@ -468,7 +485,7 @@ async function activate(context) {
     controller.updateStatus();
     vscode.window.showErrorMessage(`Codex Switchboard could not start: ${controller.startupFailure} Run Show Diagnostics.`);
   }
-  return { version: '0.2.0' };
+  return { version: '0.2.1' };
 }
 async function deactivate() { if (controller) { try { await controller.dispose(); } catch {} } }
 module.exports = { activate, deactivate, Controller };

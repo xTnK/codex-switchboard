@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { inside, regular, atomicWrite, privateDirectory, writeJson } = require('./files');
+const { blocked } = require('./history-protection');
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_FILE = 64 * 1024 * 1024, MAX_TOTAL = 128 * 1024 * 1024;
 const digest = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
@@ -30,8 +31,8 @@ function transcript(file) {
   return { id: meta.payload.id.toLowerCase(), bytes, hash: digest(bytes), events: events.map(event => JSON.stringify(canonical(event))), timestamp, file, unsupported };
 }
 
-function scan(home) {
-  const records = [], invalid = [];
+function scan(home, protection) {
+  const records = [], invalid = [], securitySkipped = [];
   let total = 0, count = 0;
   function walk(dir, archived) {
     if (!fs.existsSync(dir)) return;
@@ -42,14 +43,21 @@ function scan(home) {
       if (entry.isDirectory()) walk(file, archived);
       else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
         if (++count > 10000) throw new Error('Import exceeds the 10,000 transcript limit.');
-        total += fs.statSync(file).size;
+        if (blocked(file, protection)) { securitySkipped.push(file); continue; }
+        let size;
+        try { size = fs.statSync(file).size; } catch { invalid.push(file); continue; }
+        total += size;
         if (total > MAX_TOTAL) throw new Error('History exceeds the 128 MiB import scan limit.');
-        try { records.push({ ...transcript(file), archived }); } catch { invalid.push(file); }
+        try {
+          const record = transcript(file);
+          if (blocked(file, protection, record.id)) securitySkipped.push(file);
+          else records.push({ ...record, archived });
+        } catch { invalid.push(file); }
       }
     }
   }
   walk(path.join(home, 'sessions'), false); walk(path.join(home, 'archived_sessions'), true);
-  return { records, invalid };
+  return { records, invalid, securitySkipped };
 }
 
 function relation(existing, incoming) {
@@ -60,10 +68,11 @@ function relation(existing, incoming) {
   return 'conflict';
 }
 
-function planImport(source, destination) {
+function planImport(source, destination, protection) {
   source = fs.realpathSync(source); destination = fs.realpathSync(destination);
   if (source === destination || inside(source, destination) || inside(destination, source)) throw new Error('Source and shared Codex homes must be separate, non-nested directories.');
-  const from = scan(source), to = scan(destination);
+  if (protection?.status === 'unavailable') throw new Error('Windows Security event history is unavailable. Import was stopped before reading transcripts. Check Windows Security and try again.');
+  const from = scan(source, protection), to = scan(destination, protection);
   const map = new Map(), ambiguous = new Set();
   for (const record of to.records) {
     if (map.has(record.id)) ambiguous.add(record.id);
@@ -79,10 +88,12 @@ function planImport(source, destination) {
     if (action === 'create' || action === 'extend') map.set(incoming.id, { ...incoming, file: target, archived: existing?.archived || incoming.archived });
   }
   const counts = Object.fromEntries(['create', 'extend', 'duplicate', 'older', 'conflict', 'unsupported'].map(action => [action, items.filter(item => item.action === action).length]));
-  return { source, destination, items, invalid: from.invalid, destinationInvalid: to.invalid, counts };
+  return { source, destination, items, invalid: from.invalid, destinationInvalid: to.invalid, counts, protection, securitySkipped: [...from.securitySkipped, ...to.securitySkipped] };
 }
 
-function applyImport(plan) {
+function applyImport(plan, protection = plan.protection) {
+  if (protection?.status === 'unavailable') throw new Error('Windows Security event history is unavailable. Nothing was imported.');
+  if (plan.items.some(item => blocked(item.incoming.file, protection, item.incoming.id) || blocked(item.target, protection, item.incoming.id))) throw new Error('Windows Security reported a transcript after the preview. Nothing was imported. Review Protection history and start a new chat; do not restore it from a history backup.');
   if (plan.destinationInvalid.length) throw new Error('Shared history contains unreadable transcripts. Resolve them before importing; nothing was changed.');
   const backupRoot = privateDirectory(path.join(plan.destination, '.switchboard-imports'));
   const batch = privateDirectory(path.join(backupRoot, crypto.randomUUID()));
@@ -117,6 +128,7 @@ function applyImport(plan) {
 }
 
 function planSignature(plan) {
-  return digest(JSON.stringify({ items: plan.items.map(item => [item.action, item.incoming.file, item.incoming.hash, item.target, item.expectedHash]), invalid: plan.invalid, destinationInvalid: plan.destinationInvalid }));
+  return digest(JSON.stringify({ items: plan.items.map(item => [item.action, item.incoming.file, item.incoming.hash, item.target, item.expectedHash]), invalid: plan.invalid, destinationInvalid: plan.destinationInvalid, securitySkipped: plan.securitySkipped,
+    blockedPaths: plan.protection ? [...plan.protection.blockedPaths].sort() : [], blockedIds: plan.protection ? [...plan.protection.blockedIds].sort() : [] }));
 }
 module.exports = { transcript, scan, relation, planImport, applyImport, digest, planSignature };

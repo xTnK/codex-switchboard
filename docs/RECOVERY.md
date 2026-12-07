@@ -2,6 +2,14 @@
 
 Start with **Codex Switchboard: Show Diagnostics**. It reports operational state without tokens, account emails, prompts, or environment variables.
 
+## Security software removed a transcript
+
+Review Windows Security → Protection history and leave the file protected while the detection is unresolved. **Show Diagnostics** reports recent local Defender transcript alerts using event metadata, without opening chat contents. It does not determine whether a detection is a false positive.
+
+If the affected thread is the current conversation, end it and start a fresh chat. Continuing it can cause official Codex to append to or recreate the same flagged transcript. Reloading VS Code and opening the same chat is not a remedy. Do not use import backups to reverse quarantine; imports skip recently flagged paths and thread identities, including renamed copies. Event checks cover retained detections from the last seven days. Other security products are outside this check.
+
+The original chat may remain unavailable while quarantined; no history is silently rewritten or discarded to hide the detection. Microsoft's file-review process can assess a suspected false positive, but submitting a full transcript may disclose private content. Switchboard never uploads it automatically.
+
 ## Exited runtime
 
 Choose **Recover** after the launcher has exited. Switchboard validates the runtime's profile identity, saves the final credential cache to SecretStorage, then removes exited metadata and the stale lock. v2 never removes the canonical home; legacy v0.1 cleanup removes only its owned temporary directory. If storage fails or the identity differs, the cache is retained. Sign in again if credentials were already invalidated; an old refresh token cannot be repaired locally.

@@ -17,7 +17,8 @@ Zero dependencies reduces the supply-chain surface; it does not prove the code i
 7. A live managed turn, outstanding protocol request, or approval blocks a switch. Switchboard never kills an unrelated process and does not force-stop a busy tool.
 8. Local control uses a random 256-bit capability, bounded messages, and a local named pipe/Unix socket. No TCP listener exists. A same-user attacker can read the capability; this is outside the threat boundary.
 9. History import rejects symbolic-link traversal and non-UUID identities, checks the preview against current hashes, journals changes, and retains divergent copies. It never modifies source history or authentication files.
-10. No telemetry, token exports, automated quota rotation, remote configuration, runtime package downloads, or dynamic code evaluation is included.
+10. Windows history imports consult recent local Defender event metadata. Flagged paths and thread IDs are skipped; unavailable/incomplete metadata blocks import. This does not classify false positives or replace antivirus scanning.
+11. No telemetry, token exports, automated quota rotation, remote configuration, runtime package downloads, or dynamic code evaluation is included.
 
 ## Known limits
 
@@ -31,6 +32,12 @@ Zero dependencies reduces the supply-chain surface; it does not prove the code i
 - Windows startup view recovery invokes VS Code’s Reload Webviews command once after stable idle; it affects other open webviews too and can be disabled. If the bridge reports an active turn, approval, or sandbox setup, recovery is skipped. It does not stop the native backend.
 - Finish background commands before switching. The bridge observes active turns, requests and approvals; detached jobs outside that lifecycle are not guaranteed to survive a backend reload.
 - No release can promise that two paid accounts are permitted on a device or combine their quotas. Service restrictions remain enforced by OpenAI.
+
+## Antivirus detections in chat transcripts
+
+Defender event checks read local metadata only. They neither open affected chat bodies nor upload samples. Imports do not restore recently detected transcripts from cached previews or another home. Metadata coverage is bounded to retained events from the last seven days; other antivirus products are not queried. A detection arriving after the final check can still race a filesystem write; normal antivirus enforcement remains active, and Switchboard does not retry around quarantine.
+
+Official Codex owns ordinary transcript writes. Continuing a quarantined conversation can recreate the same file even when Switchboard does not import anything. Start a fresh chat and use Microsoft's review process for a suspected false positive. Do not treat a clean scan of the VSIX as clearance for a separately flagged transcript. No detection suppression, exclusion, automatic restore, or content obfuscation is included.
 
 ## Reporting
 

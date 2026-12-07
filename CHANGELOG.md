@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.1 — 2026-12-07
+
+- Add read-only, bounded Windows Defender event checks for transcript detections, without opening chat bodies or changing antivirus settings.
+- Skip recently flagged paths and thread IDs during history import, including copies from another home; revalidate security state before writes.
+- Stop imports when Windows event metadata is unavailable or incomplete; keep account switching independent of history scans.
+- Handle transcript removal between directory listing and stat without aborting the whole source scan.
+- Explain quarantined active-chat logs in Diagnostics and recovery guidance. No automatic restore, exclusions, obfuscation, or private-log uploads.
+- Add security-metadata and quarantine-race regression tests. The v0.2.0 launcher remains compatible.
+
 ## 0.2.0 — 2026-12-07
 
 - Replace disposable model-backend homes with the canonical Codex home, preserving Windows sandbox setup, configuration, and physical rollout paths.

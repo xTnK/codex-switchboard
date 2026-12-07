@@ -39,6 +39,14 @@ The active working conversation stayed in its separate home. Only the disposable
 
 The Windows frontend occasionally remained in its startup placeholder despite successful native initialization. VS Code’s Reload Webviews command recovered it; startup recovery now performs that command once after stable idle. The command affects all open webviews, is configurable, and skips active work. Treat this as a compatibility workaround for the official extension’s restored-view behavior, not a public integration contract.
 
+## 0.2.1 transcript-protection checks
+
+Regression tests use harmless synthetic transcript data and injected Defender metadata. They cover scoping and Windows path case, copied thread identities after quarantine, skipping flagged bodies before reads, changes after preview, unavailable or truncated event history, and files disappearing during stat. The actual local read-only event query was also exercised successfully without opening the affected transcript. No live malware samples or antivirus exceptions are used. Account-switch/runtime code is unchanged from the v0.2.0 real-account acceptance above.
+
+## Open-source implementation review
+
+Reviewed selected lifecycle/shared-history files from [Codex Account Profiles at af36747](https://github.com/tahaluh/codex-account-profiles/tree/af36747cb9854fcd5278da860d381a0ed60fba0d): `src/switchState.ts`, `src/nativeLauncher.ts`, `src/codexClient.ts`, `bin/turn-lifecycle.js`, `bin/conversation-state.js`, and `bin/shared-home.js`. The comparison covered correlating switch results, busy-turn tracking, and per-account versus canonical state. No implementation files were copied or executed. This was a targeted source review, not a security audit of that project; its credential storage/refresh/export facilities were not adopted.
+
 ## Real-account acceptance checklist
 
 Use two accounts you own and a disposable project. Back up your Codex home. Never commit, export publicly, or attach the real sign-ins to a test report.

@@ -2,7 +2,7 @@
 
 A small, dependency-free VS Code companion for switching your own Codex accounts while retaining one local conversation history.
 
-**Status: experimental v0.2.0.** Automated tests and offline native-launcher checks are included. Windows acceptance testing has also exercised two real accounts, model replies through the Codex interface, shared-chat continuation, reloads, a cold start, and persistent sandbox setup. This does not certify subscription entitlements or other platforms. This is independent software, not an OpenAI product or endorsement.
+**Status: experimental v0.2.1.** Automated tests and offline native-launcher checks are included. Windows acceptance testing has also exercised two real accounts, model replies through the Codex interface, shared-chat continuation, reloads, a cold start, and persistent sandbox setup. This does not certify subscription entitlements or other platforms. This is independent software, not an OpenAI product or endorsement.
 
 ## What it does
 
@@ -11,7 +11,7 @@ A small, dependency-free VS Code companion for switching your own Codex accounts
 - Uses the stable canonical Codex home for sandbox setup, configuration and history. The official Codex binary handles token refresh; Switchboard saves the latest credential cache before switching.
 - Shares local sessions and the native SQLite store across accounts, including account-filtered history lists and searches.
 - Waits for an idle backend, closes it through stdin EOF, saves its refreshed credentials, prepares the chosen account, and reloads VS Code.
-- Imports other local Codex histories with a preview, content comparison, pre-change backups, and a write-ahead journal.
+- Imports other local Codex histories with a preview, content comparison, pre-change backups, and a write-ahead journal. On Windows, checks recent Defender event metadata before preview and again before applying changes; skips recently flagged paths and thread IDs.
 - Restores your previous `chatgpt.cliExecutable` setting when integration is disabled.
 - On Windows, refreshes open VS Code webviews once after the managed backend becomes idle to reconnect a blank restored Codex pane. This also refreshes other open webviews; disable `codexSwitchboard.refreshWebviewsOnStartup` to opt out. Active turns, approvals and sandbox setup skip this recovery.
 
@@ -21,7 +21,7 @@ There are **no runtime or development npm dependencies**, extension-authored out
 
 Requires desktop VS Code 1.96+, the official OpenAI Codex extension, and an available VS Code SecretStorage backend. The default supported setup is a **single local VS Code window on native Windows**. The same source includes macOS/Linux paths and CI coverage, but their real Codex integrations are not manually certified. Remote SSH/WSL/containers, the Codex desktop app, and simultaneous unmanaged CLI clients are outside v0.2 support.
 
-1. Download `codex-switchboard-0.2.0.vsix` and its SHA-256 file from [Releases](https://github.com/xTnK/codex-switchboard/releases), or build the package yourself.
+1. Download `codex-switchboard-0.2.1.vsix` and its SHA-256 file from [Releases](https://github.com/xTnK/codex-switchboard/releases), or build the package yourself.
 2. In VS Code, run **Extensions: Install from VSIX** and select the package. Installation alone does not replace your Codex executable or import credentials.
 3. Run **Codex Switchboard: Add Account (Browser Login)** for each account. Give each a nickname and complete the official browser sign-in. A temporary terminal runs only `codex login`.
 4. Finish current Codex work and close other Codex clients/backends. Keep the VS Code window containing Switchboard open; its original backend exits normally during the reload.
@@ -47,6 +47,12 @@ Windows staging/storage directories receive explicit ACLs for the current user, 
 The extension serializes SecretStorage writes and checks account identity before updating a saved profile. A crash retains the canonical cache, original backup and journal for recovery. Recovery never deletes the canonical home or its sandbox/history. Older v0.1 temporary runtimes are saved before their owned directories are removed. Never share credentials, extension storage, full Codex homes, or history backups.
 
 Account labels do not prove which account the server will accept. Parsed JWT identity is used only to prevent local profile mix-ups. OpenAI's official login and backend perform authentication.
+
+## Antivirus alerts in conversation transcripts
+
+A `.jsonl` under `sessions/` is a transcript written by official Codex, not the Switchboard executable. Defender may quarantine it, and continuing that same chat can recreate it. A filename or a clean scan of the extension cannot establish whether a transcript detection is a false positive. Leave the detection protected, review Windows Security → Protection history, and start a new chat rather than continuing the flagged one. Switchboard does not edit or encode transcript contents to evade detection, restore quarantined files, change antivirus settings, or upload private logs.
+
+**Show Diagnostics** reads only recent local Defender event metadata and reports affected transcript counts. History import skips affected paths and logical thread IDs, including renamed copies in another home, and rechecks before writing. If Windows event history is unavailable or incomplete, import stops; account switching remains independent of transcript scanning. The check covers retained Defender events from the last seven days, not other antivirus products or a full malware scan. [Microsoft’s review portal](https://www.microsoft.com/en-us/wdsi/filesubmission) can assess suspected misclassification; private conversations should not be uploaded without reviewing their contents.
 
 ## Shared conversations and history import
 
@@ -109,7 +115,7 @@ The stable-home native smoke test additionally checks the v2 broker, applied acc
 node scripts/verify-stable-home.js /absolute/path/to/codex /absolute/path/to/Code
 ```
 
-**Upgrade from any v0.1 release:** finish current work, Disable Integration, install v0.2.0, reload VS Code, then Enable Integration and review the new active-cache confirmation. Saved profiles are retained. Installing a VSIX alone does not update the older generated launcher. v0.2 refuses to silently migrate an enabled old integration.
+**Upgrade from any v0.1 release:** finish current work, Disable Integration, install v0.2.1, reload VS Code, then Enable Integration and review the new active-cache confirmation. Saved profiles are retained. Installing a VSIX alone does not update the older generated launcher. v0.2 refuses to silently migrate an enabled old integration. The 0.2.1 diagnostics/import update is compatible with the 0.2.0 launcher and does not require another integration migration.
 
 
 ## Source review
