@@ -8,3 +8,5 @@ auth.json
 *.jsonl
 .env*
 !test/fixtures/
+
+.local/

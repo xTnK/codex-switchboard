@@ -15,6 +15,7 @@ class Rpc {
     this.lines.on('line', line => {
       let message;
       try { message = JSON.parse(line); } catch { return this.fail(); }
+      if (message.method && message.id === undefined) observers.onNotification?.(message);
       if (message.method && message.id !== undefined) {
         this.child.stdin.write(`${JSON.stringify({ id: message.id, error: { code: -32601, message: 'Interactive actions are not supported during history indexing.' } })}\n`);
         return;
@@ -43,7 +44,7 @@ class Rpc {
     });
   }
   async initialize() {
-    await this.call('initialize', { clientInfo: { name: 'codex_switchboard', title: 'Codex Switchboard', version: '0.1.2' }, capabilities: { experimentalApi: true } });
+    await this.call('initialize', { clientInfo: { name: 'codex_switchboard', title: 'Codex Switchboard', version: '0.2.0' }, capabilities: { experimentalApi: true } });
     this.child.stdin.write(`${JSON.stringify({ method: 'initialized', params: {} })}\n`);
   }
   async close() {

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.0 — 2026-12-07
+
+- Replace disposable model-backend homes with the canonical Codex home, preserving Windows sandbox setup, configuration, and physical rollout paths.
+- Back up the original active cache in SecretStorage before account replacement; restore it on Disable with account identity and partial-write recovery checks.
+- Start eagerly and prepare the selected profile through an authenticated local broker before native startup.
+- Release host ownership through the broker lease after final persistence, allowing reload handoff even when the old Electron host lingers.
+- Require explicit disable/re-enable of older generated launchers and explain the changed credential-cache behavior.
+- Coordinate runtime preparation and launcher claiming under one operation lock.
+- Keep blocking Windows launcher stream pumps on dedicated threads and retain the native cache when reloading the same account.
+- Recover the restored Codex webview after stable native idle on Windows, with an opt-out and an active-work guard. VS Code’s command refreshes all open webviews.
+- Add isolated native stable-home checks, real Windows acceptance results, and recovery regression tests.
+
 ## 0.1.2 — 2026-12-06
 
 - Restore the saved last-selected account automatically when VS Code opens with missing runtime metadata.

@@ -45,6 +45,18 @@ test('active turns, pending requests and approval requests all block switching',
   a.fromServer({ method: 'turn/completed', params: { threadId: 'one' } }); assert.equal(a.idle(), false);
   a.fromClient({ id: 'approval', result: {} }); assert.equal(a.idle(), true);
 });
+
+test('Windows sandbox setup blocks switching and view recovery until completion', () => {
+  const activity = new Activity();
+  activity.fromClient({ id: 1, method: 'windowsSandbox/setupStart' });
+  activity.fromServer({ id: 1, result: {} });
+  assert.equal(activity.idle(), false);
+  activity.fromServer({ method: 'windowsSandbox/setupCompleted', params: { success: true } });
+  assert.equal(activity.idle(), true);
+  activity.fromClient({ id: 2, method: 'windowsSandbox/setupStart' });
+  activity.fromServer({ id: 2, error: { code: -1 } });
+  assert.equal(activity.idle(), true);
+});
 test('protocol errors and oversized inspection frames fail closed', () => {
   const a = new Activity(), lines = new Lines(m => a.fromServer(m), () => { a.unsafe = true; }, 20);
   lines.push('{bad}\n'); assert.equal(a.idle(), false);

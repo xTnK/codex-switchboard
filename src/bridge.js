@@ -7,14 +7,18 @@ const { readJson, writeJson, acquireLock, inside, privateDirectory } = require('
 const { endpoint, authorized } = require('./transport');
 const { codexArgs, syncConfig } = require('./home');
 const { codexProcesses, parentPid } = require('./processes');
+const { activateFromHost } = require('./broker');
 
 class Activity {
   constructor() { this.pending = new Map(); this.serverRequests = new Set(); this.active = new Set(); this.unsafe = false; }
   fromClient(message) {
+    if (message.method === 'windowsSandbox/setupStart') this.active.add('windows-sandbox-setup');
     if (message.method && message.id !== undefined) this.pending.set(JSON.stringify(message.id), message.method);
     else if (message.id !== undefined) this.serverRequests.delete(JSON.stringify(message.id));
   }
   fromServer(message) {
+    if (message.error && this.pending.get(JSON.stringify(message.id)) === 'windowsSandbox/setupStart') this.active.delete('windows-sandbox-setup');
+    if (message.method === 'windowsSandbox/setupCompleted') this.active.delete('windows-sandbox-setup');
     if (message.method && message.id !== undefined) this.serverRequests.add(JSON.stringify(message.id));
     if (!message.method && message.id !== undefined) this.pending.delete(JSON.stringify(message.id));
     const p = message.params || {};
@@ -53,16 +57,31 @@ async function run(root, args, options = {}) {
     const child = spawn(launch.cli, args, { stdio: 'inherit', windowsHide: true, env: cleanEnvironment() });
     return new Promise((resolve, reject) => { child.once('error', reject); child.once('exit', code => resolve(code || 0)); });
   }
-  let current;
+  let current, releaseClaim;
   // A window reload may start the official extension before Switchboard has
   // persisted the exiting backend's refreshed credentials and prepared a home.
-  for (let attempt = 0; attempt < 100; attempt++) {
+  for (let attempt = 0; attempt < 400; attempt++) {
     try { current = readJson(path.join(root, 'runtime.json')); } catch (error) { if (error.code !== 'ENOENT') throw error; }
-    if (current?.state === 'prepared') break;
+    if (current?.state === 'prepared') {
+      try { releaseClaim = acquireLock(path.join(root, 'operation.lock')); }
+      catch { await new Promise(resolve => setTimeout(resolve, 100)); continue; }
+      // Preparation and claiming must be one serialized handoff. The host may
+      // have recreated or adopted the runtime since the first read above.
+      try { current = readJson(path.join(root, 'runtime.json')); }
+      catch (error) { releaseClaim(); releaseClaim = undefined; throw error; }
+      if (current.state === 'prepared') break;
+      releaseClaim(); releaseClaim = undefined;
+    }
     await new Promise(resolve => setTimeout(resolve, 100));
   }
-  if (current?.state !== 'prepared' || !inside(path.join(launch.shared, '.switchboard-runtime'), current.home)) throw new Error('No prepared account runtime. Run Codex Switchboard: Switch Account.');
-  const release = acquireLock(path.join(root, 'backend.lock'));
+  const validHome = current && (current.version === 2 ? path.resolve(current.home) === path.resolve(launch.shared) : inside(path.join(launch.shared, '.switchboard-runtime'), current.home));
+  if (!releaseClaim || current?.state !== 'prepared' || !validHome) {
+    if (releaseClaim) releaseClaim();
+    throw new Error('No prepared account runtime. Run Codex Switchboard: Switch Account.');
+  }
+  let release;
+  try { release = acquireLock(path.join(root, 'backend.lock')); }
+  catch (error) { releaseClaim(); throw error; }
   let child, server, stopping = false, exited = false, finalized = false;
   const activity = new Activity();
   let exitResolve;
@@ -82,6 +101,7 @@ async function run(root, args, options = {}) {
     // preparer's PID. Windows has one additional native-launcher parent hop.
     record.ownerPid = options.ownerPid ?? (process.platform === 'win32' ? await parentPid(process.ppid) : process.ppid);
     writeJson(path.join(root, 'runtime.json'), record);
+    releaseClaim(); releaseClaim = undefined;
     if (process.platform !== 'win32') privateDirectory(path.dirname(record.endpoint));
     if (!options.skipProcessCheck) {
       let other = await codexProcesses();
@@ -91,6 +111,7 @@ async function run(root, args, options = {}) {
       }
       if (other.length) throw new Error('Another Codex native process is running. Close other Codex CLI/app/IDE sessions before starting Switchboard.');
     }
+    if (current.version === 2) await activateFromHost(root, record.ownerPid, current.profileId);
     child = spawn(launch.cli, codexArgs(args, current.home, launch.shared), {
       stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true,
       env: { ...cleanEnvironment(), CODEX_HOME: current.home },
@@ -100,7 +121,7 @@ async function run(root, args, options = {}) {
     child.once('exit', code => { exited = true; exitResolve(code || 0); });
     const output = new Lines(message => {
       activity.fromServer(message);
-      if (message.id !== undefined && !message.method && pendingConfig.delete(JSON.stringify(message.id)) && !message.error) syncConfig(current.home, launch.shared);
+      if (message.id !== undefined && !message.method && pendingConfig.delete(JSON.stringify(message.id)) && !message.error && current.version !== 2) syncConfig(current.home, launch.shared);
     }, () => { activity.unsafe = true; });
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', chunk => {
@@ -113,7 +134,7 @@ async function run(root, args, options = {}) {
         if (message.id !== undefined) process.stdout.write(`${JSON.stringify({ id: message.id, error: { code: -32000, message: stopping ? 'Switchboard is changing accounts. The VS Code window will reload.' : 'Use Codex Switchboard account commands, or disable integration before changing the Codex sign-in.' } })}\n`);
         return;
       }
-      if (['config/value/write', 'config/batchWrite'].includes(message.method)) {
+      if (current.version !== 2 && ['config/value/write', 'config/batchWrite'].includes(message.method)) {
         message.params ||= {};
         if (!message.params.filePath || path.resolve(message.params.filePath) === path.join(current.home, 'config.toml')) {
           message.params.filePath = path.join(launch.shared, 'config.toml');
@@ -148,7 +169,7 @@ async function run(root, args, options = {}) {
         try { request = JSON.parse(buffer.split('\n')[0]); } catch { return socket.destroy(); }
         if (!authorized(record.nonce, request.nonce)) return socket.destroy();
         const reply = value => socket.end(`${JSON.stringify(value)}\n`);
-        if (request.action === 'status') return reply({ idle: activity.idle(), stopping, exited });
+        if (request.action === 'status') return reply({ idle: activity.idle(), working: Boolean(activity.active.size || activity.serverRequests.size), stopping, exited });
         if (request.action !== 'stop') return reply({ error: 'Unknown control action.' });
         if (!activity.idle() || stopping) return reply({ busy: true });
         stopping = true;
@@ -171,6 +192,7 @@ async function run(root, args, options = {}) {
     close();
     return code;
   } catch (error) {
+    if (releaseClaim) { releaseClaim(); releaseClaim = undefined; }
     process.stdin.destroy();
     if (child && !exited) { child.stdin.end(); await exitPromise; }
     if (server?.listening) await new Promise(resolve => server.close(resolve));

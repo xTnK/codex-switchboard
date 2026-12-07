@@ -10,11 +10,36 @@
 
 `node scripts/verify-launcher.js <absolute Codex executable> <absolute Code executable>` additionally covers the complete compiled Windows launcher → Electron/Node bridge → official native backend chain. It expects initialize/account/config replies before stdin EOF and verifies the backend's actual launching-host PID. Only the temporary harness skips the unrelated-Codex-process scan, so it can run alongside an existing user session. It never changes production configuration or uses real credentials.
 
+`node scripts/verify-stable-home.js <absolute Codex executable> <absolute Code executable>` exercises the v2 launcher/broker path with synthetic accounts, stable sandbox-readiness state, shared history and encrypted-original restoration. Workspace discovery requires live authentication in newer native builds, so this offline check verifies applied cache identity rather than claiming synthetic accounts authenticate.
+
 `python scripts/package.py` builds a deterministic VSIX. Re-run it and compare the SHA-256, inspect the archive allowlist, and install it into an isolated VS Code profile before using real accounts.
 
 `integration/vscode-host.js` exports a VS Code extension-host test entrypoint. Launch desktop VS Code with an empty `--user-data-dir`, an empty `--extensions-dir`, this repository as `--extensionDevelopmentPath`, and that file as `--extensionTestsPath`. It verifies activation, command registration, diagnostics and that activation alone does not change `chatgpt.cliExecutable`. Never point this test at your working profile.
 
-## Real-account acceptance (not yet performed for v0.1)
+## Windows acceptance results — 2026-12-07
+
+Tested with VS Code **1.149.0**, the official Codex extension **26.1201.41126**, and its CLI **0.174.0-alpha.17**. The disposable profile used native VS Code SecretStorage and an empty project. No private work histories or real credentials are included in this repository.
+
+| Check | Observed result |
+|---|---|
+| Two saved real sign-ins | Both decrypted through VS Code SecretStorage; native account identities matched the selected profiles |
+| Native Main → Second → Main | Authenticated limits and minimal model replies succeeded; the same native transcript continued across accounts |
+| Main Reload Window | New extension host, selected account retained, usable Codex form without reselecting an account |
+| GUI switch to Second | New backend and matching native identity; usable Codex form |
+| GUI model turn with Second | Actual assistant reply completed in the Codex pane |
+| Second Reload Window | Selected account retained and usable pane |
+| GUI return to Main | Prior Second conversation remained available in history |
+| Continue that conversation with Main | Actual assistant reply appended to the same transcript, preserving Second’s reply |
+| Full close and cold start with Main | New application/host, Main retained, usable pane |
+| Windows setup | Official setup completed in the stable test home; the prompt stayed absent through reloads, switching and cold start |
+
+The official pane did not automatically reopen its previously selected chat after reload; opening it from shared history worked. One account’s freshly issued credentials still reported Free even though its owner had purchased a trial offer; real Codex model calls worked. These tests do not establish Plus billing, model entitlements, or pooled quotas.
+
+The active working conversation stayed in its separate home. Only the disposable fixture excluded that known unrelated backend from its process scan; production still refuses concurrent native clients. Real-account acceptance did not bypass the production credential, identity, busy-turn or backend-ownership checks. Refreshed credentials were preserved through the original profile’s SecretStorage API. The private fixture and its local reports are excluded from Git and the VSIX.
+
+The Windows frontend occasionally remained in its startup placeholder despite successful native initialization. VS Code’s Reload Webviews command recovered it; startup recovery now performs that command once after stable idle. The command affects all open webviews, is configurable, and skips active work. Treat this as a compatibility workaround for the official extension’s restored-view behavior, not a public integration contract.
+
+## Real-account acceptance checklist
 
 Use two accounts you own and a disposable project. Back up your Codex home. Never commit, export publicly, or attach the real sign-ins to a test report.
 

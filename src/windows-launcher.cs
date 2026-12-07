@@ -73,17 +73,19 @@ internal static class SwitchboardLauncher
                 if (child == null) return 1;
                 // Explicit pipes avoid inheriting unintended handles. Copy raw
                 // bytes; do not decode, inspect or persist protocol contents.
+                // All three pumps block on I/O. Dedicated threads avoid waiting
+                // for ThreadPool worker injection during IDE initialization.
                 Task.Factory.StartNew(delegate {
                     try { Pump(Console.OpenStandardInput(), child.StandardInput.BaseStream); }
                     catch { }
                     finally { try { child.StandardInput.Close(); } catch { } }
-                });
+                }, TaskCreationOptions.LongRunning);
                 Task output = Task.Factory.StartNew(delegate {
                     Pump(child.StandardOutput.BaseStream, Console.OpenStandardOutput());
-                });
+                }, TaskCreationOptions.LongRunning);
                 Task error = Task.Factory.StartNew(delegate {
                     Pump(child.StandardError.BaseStream, Console.OpenStandardError());
-                });
+                }, TaskCreationOptions.LongRunning);
                 child.WaitForExit();
                 Task.WaitAll(output, error);
                 return child.ExitCode;

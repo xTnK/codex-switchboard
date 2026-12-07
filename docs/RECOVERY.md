@@ -4,7 +4,7 @@ Start with **Codex Switchboard: Show Diagnostics**. It reports operational state
 
 ## Exited runtime
 
-Choose **Recover** after the launcher has exited. Switchboard validates the runtime's profile identity, saves the final credential cache to SecretStorage, then removes the owned runtime directory and its stale lock. If storage fails or the identity differs, the cache is retained. Sign in again if credentials were already invalidated; an old refresh token cannot be repaired locally.
+Choose **Recover** after the launcher has exited. Switchboard validates the runtime's profile identity, saves the final credential cache to SecretStorage, then removes exited metadata and the stale lock. v2 never removes the canonical home; legacy v0.1 cleanup removes only its owned temporary directory. If storage fails or the identity differs, the cache is retained. Sign in again if credentials were already invalidated; an old refresh token cannot be repaired locally.
 
 ## Interrupted indexing
 
@@ -30,4 +30,4 @@ An interrupted Add Account operation can leave a directory under the extension's
 
 ## Restore the official extension
 
-Prefer **Disable Integration**, which saves credentials and restores the previous global executable setting. If Switchboard cannot activate, remove its own `chatgpt.cliExecutable` override from VS Code user settings and reload. Your original shared `auth.json` remains, but can need reauthentication if its copied refresh token became stale.
+Prefer **Disable Integration**, which saves credentials and restores the previous global executable setting. If Switchboard cannot activate, remove its own `chatgpt.cliExecutable` override from VS Code user settings and reload. The canonical cache remains on disk and the encrypted original-cache backup remains in SecretStorage. Re-enable Switchboard and use Disable Integration to restore that backup when the extension works again. Do not remove saved profiles or extension storage until recovery is complete.

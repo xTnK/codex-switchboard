@@ -7,7 +7,7 @@ const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
 const readline = require('node:readline');
 const { temporary, auth } = require('./helpers');
-const { writeJson, readJson, privateDirectory } = require('../src/files');
+const { writeJson, readJson, privateDirectory, acquireLock } = require('../src/files');
 const { prepareHome } = require('../src/home');
 const { control } = require('../src/transport');
 
@@ -18,6 +18,13 @@ test('real bridge subprocess refuses mid-turn switches, preserves refresh and ex
   fs.writeFileSync(path.join(shared, 'auth.json'), auth('original'));
   writeJson(path.join(root, 'launch.json'), { cli: process.execPath, shared });
   writeJson(path.join(root, 'runtime.json'), { state: 'prepared', home, profileId: 'dummy', nonce: crypto.randomBytes(32).toString('hex') });
+  const releasePreparation = acquireLock(path.join(root, 'operation.lock'));
+  const preparedRun = crypto.randomUUID();
+  const preparation = setTimeout(() => {
+    writeJson(path.join(root, 'runtime.json'), { state: 'prepared', home, profileId: 'dummy', runId: preparedRun, nonce: crypto.randomBytes(32).toString('hex') });
+    releasePreparation();
+  }, 200);
+  t.after(() => clearTimeout(preparation));
   const script = 'require(process.argv[1]).run(process.argv[2],process.argv.slice(3),{skipProcessCheck:true,ownerPid:process.ppid}).then(c=>{process.exitCode=c}).catch(e=>{process.stderr.write(e.message);process.exitCode=1})';
   const bridge = spawn(process.execPath, ['-e', script, path.resolve('src/bridge.js'), root, path.resolve('test/fixtures/fake-cli.js'), 'app-server'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
   let errors = ''; bridge.stderr.on('data', b => { errors += b; });
@@ -35,6 +42,7 @@ test('real bridge subprocess refuses mid-turn switches, preserves refresh and ex
     await new Promise(resolve => setTimeout(resolve, 50));
   }
   assert.equal(record.state, 'running', errors);
+  assert.equal(record.runId, preparedRun, 'launcher must wait for the host to finish replacing prepared metadata');
   assert.equal(record.ownerPid, process.pid);
   await call('initialize'); await call('test/start');
   assert.equal((await control(record, 'stop')).busy, true);

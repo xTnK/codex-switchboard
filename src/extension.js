@@ -15,6 +15,9 @@ const { codexProcesses } = require('./processes');
 const { planImport, applyImport, planSignature } = require('./history');
 const { Rpc } = require('./rpc');
 const { failureReason } = require('./failures');
+const { SharedAuth } = require('./shared-auth');
+const { startBroker } = require('./broker');
+const { recoverViews } = require('./view-recovery');
 const runFile = promisify(execFile);
 let controller;
 
@@ -27,6 +30,36 @@ class Controller {
     this.status.command = 'codexSwitchboard.switchAccount';
     context.subscriptions.push(this.status);
   }
+  sharedAuth() {
+    if (!this.nativeAuth || this.nativeAuth.shared !== this.shared()) this.nativeAuth = new SharedAuth(this.root, this.shared(), this.vault, this.context.secrets);
+    return this.nativeAuth;
+  }
+  async ensureBroker() {
+    if (this.broker) return;
+    this.broker = await startBroker(this.root, async profileId => {
+      const record = this.checkedRecord();
+      if (!this.context.globalState.get('enabled', false) || !record || record.version !== 2 || record.state !== 'starting' || record.ownerPid !== process.pid || record.profileId !== profileId || this.context.globalState.get('selected') !== profileId) throw new Error('Activation does not match the current managed launch.');
+      const lock = readJson(path.join(this.root, 'backend.lock'));
+      if (lock.pid !== record.pid || !alive(lock.pid)) throw new Error('Activation has no live managed backend lease.');
+      await this.sharedAuth().activate(profileId);
+    });
+  }
+  startPersistenceTimer() {
+    if (this.timer) return;
+    this.timer = setInterval(() => {
+      if (!this.busy) this.persist().catch(() => { this.status.tooltip = 'Sign-in could not be saved. Run Diagnostics before closing VS Code.'; });
+    }, 1000);
+    this.context.subscriptions.push({ dispose: () => clearInterval(this.timer) });
+  }
+  startViewRecovery() {
+    if (process.platform !== 'win32' || this.viewTask || this.config().inspect('refreshWebviewsOnStartup')?.globalValue === false) return;
+    this.viewTask = recoverViews({
+      read: () => this.checkedRecord(),
+      probe: record => control(record, 'status', 2000),
+      refresh: () => vscode.commands.executeCommand('workbench.action.webview.reloadWebviewAction'),
+      stopped: () => this.disposed || !this.context.globalState.get('enabled', false),
+    }).then(result => { this.viewRecoveryResult = result; }).catch(() => { this.viewRecoveryResult = 'unavailable'; });
+  }
   config() { return vscode.workspace.getConfiguration('codexSwitchboard'); }
   shared() { return path.resolve(this.config().inspect('sharedHome')?.globalValue || process.env.CODEX_HOME || path.join(os.homedir(), '.codex')); }
   record() {
@@ -34,21 +67,34 @@ class Controller {
   }
   checkedRecord() {
     const record = this.record();
-    if (record && (!inside(path.join(this.shared(), '.switchboard-runtime'), record.home) || !this.vault.list().some(p => p.id === record.profileId))) throw new Error('Runtime ownership is invalid. No credentials were read or changed.');
-    if (record?.ownerPid && record.ownerPid !== process.pid && alive(record.ownerPid)) throw new Error('Another VS Code window owns this account runtime. Use Switchboard in that window. Version 0.1 supports one managed window.');
+    const validHome = !record || (record.version === 2 ? path.resolve(record.home) === this.shared() : inside(path.join(this.shared(), '.switchboard-runtime'), record.home));
+    if (record && (!validHome || !this.vault.list().some(p => p.id === record.profileId))) throw new Error('Runtime ownership is invalid. No credentials were read or changed.');
+    if (record?.ownerPid && record.ownerPid !== process.pid && this.ownerActive(record)) throw new Error('Another VS Code window owns this account runtime. Use Switchboard in that window. One managed window is supported.');
     return record;
+  }
+  ownerActive(record) {
+    if (!alive(record.ownerPid)) return false;
+    // Electron may keep an extension-host process alive well after deactivate.
+    // v2 releases its broker only AFTER final credential persistence completes.
+    // Its released lease, rather than a lingering PID, permits the handoff.
+    return record.version !== 2 || fs.existsSync(path.join(this.root, `broker-${record.ownerPid}.json`));
   }
   async startupRecord(timeoutMs = 15000) {
     const deadline = Date.now() + timeoutMs;
     while (true) {
       const record = this.record();
       const lockFile = path.join(this.root, 'backend.lock');
-      const lease = fs.existsSync(lockFile) ? readJson(lockFile) : undefined;
+      let lease;
+      try { lease = readJson(lockFile); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+      const operationFile = path.join(this.root, 'operation.lock');
+      let operation;
+      try { operation = readJson(operationFile); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+      const waitingOperation = operation?.pid !== process.pid && alive(operation?.pid);
       const previousOwner = record?.ownerPid && record.ownerPid !== process.pid;
-      const waitingOwner = previousOwner && alive(record.ownerPid);
+      const waitingOwner = previousOwner && this.ownerActive(record);
       const waitingExit = record && alive(record.pid) && (record.state === 'exited' || previousOwner);
       const waitingClaim = record?.state === 'starting' || (!record || record.state === 'prepared') && alive(lease?.pid);
-      if (!waitingOwner && !waitingExit && !waitingClaim) return this.checkedRecord();
+      if (!waitingOwner && !waitingExit && !waitingClaim && !waitingOperation) return this.checkedRecord();
       if (Date.now() >= deadline) {
         if (waitingOwner) return this.checkedRecord(); // Preserve the other window's ownership error.
         throw new Error('The previous launcher is still exiting. Use Switch Account or Diagnostics to recover after it finishes.');
@@ -60,7 +106,7 @@ class Controller {
     const profile = this.vault.list().find(p => p.id === this.context.globalState.get('selected'));
     const enabled = this.context.globalState.get('enabled', false);
     this.status.text = `$(account) ${enabled ? profile?.label || 'Choose Codex account' : 'Codex Switchboard (off)'}`;
-    this.status.tooltip = 'Choose a saved Codex account. Switches wait for idle and reload this window.';
+    this.status.tooltip = this.upgradeRequired ? 'Finish current work, disable integration, reload VS Code, then enable the stable-home integration.' : 'Choose a saved Codex account. Switches wait for idle and reload this window.';
     this.status.show();
   }
   async exclusive(task) {
@@ -98,7 +144,7 @@ class Controller {
     return cli;
   }
   async label() {
-    const label = await vscode.window.showInputBox({ title: 'Account nickname', prompt: 'A local label, such as Personal or Second account. Do not enter passwords or tokens.', validateInput: value => !value.trim() || value.length > 60 || /[\r\n\0]/.test(value) ? 'Use 1–60 characters.' : undefined });
+    const label = await vscode.window.showInputBox({ title: 'Account nickname', prompt: 'A local label, such as Personal or Second account. Do not enter passwords or tokens.', validateInput: value => !value.trim() || value.length > 60 || /[\r\n\0]/.test(value) ? 'Use 1â€“60 characters.' : undefined });
     return label?.trim();
   }
   async choose(title) {
@@ -114,7 +160,7 @@ class Controller {
     const loginRoot = privateDirectory(path.join(this.root, 'logins'));
     const home = privateDirectory(path.join(loginRoot, crypto.randomUUID()));
     atomicWrite(path.join(home, 'config.toml'), 'cli_auth_credentials_store = "file"\n');
-    const terminal = vscode.window.createTerminal({ name: 'Codex Switchboard — official login', shellPath: cli, shellArgs: ['login'], env: { CODEX_HOME: home, ELECTRON_RUN_AS_NODE: null }, isTransient: true });
+    const terminal = vscode.window.createTerminal({ name: 'Codex Switchboard â€” official login', shellPath: cli, shellArgs: ['login'], env: { CODEX_HOME: home, ELECTRON_RUN_AS_NODE: null }, isTransient: true });
     terminal.show();
     let stored = false;
     try {
@@ -151,7 +197,9 @@ class Controller {
   persist(record) {
     const next = this.saving.catch(() => {}).then(async () => {
       record ||= this.checkedRecord();
-      if (!record || !fs.existsSync(path.join(record.home, 'auth.json'))) return;
+      if (!record) return;
+      if (record.version === 2) { await this.sharedAuth().persist(record.profileId); return; }
+      if (!fs.existsSync(path.join(record.home, 'auth.json'))) return;
       const auth = readAuth(path.join(record.home, 'auth.json'));
       const artifacts = readArtifacts(record.home);
       const hash = crypto.createHash('sha256').update(auth.text).update(JSON.stringify(artifacts)).digest('hex');
@@ -166,7 +214,7 @@ class Controller {
     const lock = path.join(this.root, 'backend.lock');
     if (fs.existsSync(lock) && alive(readJson(lock).pid)) throw new Error('Backend lock still belongs to a running process.');
     await this.persist(record); // Do not delete a refreshed token until the vault write succeeds.
-    removeOwnedDirectory(path.join(this.shared(), '.switchboard-runtime'), record.home);
+    if (record.version !== 2) removeOwnedDirectory(path.join(this.shared(), '.switchboard-runtime'), record.home);
     fs.unlinkSync(path.join(this.root, 'runtime.json'));
     if (fs.existsSync(lock)) fs.unlinkSync(lock);
     this.lastAuthHash = '';
@@ -201,27 +249,21 @@ class Controller {
       if (alive(readJson(lock).pid)) throw new Error('Backend lock still belongs to a running process.');
       fs.unlinkSync(lock);
     }
-    const { text, artifacts } = await this.vault.get(profileId);
+    await this.vault.get(profileId);
     const shared = this.shared(); fs.mkdirSync(shared, { recursive: true });
-    const runtimeRoot = privateDirectory(path.join(shared, '.switchboard-runtime'));
-    const home = privateDirectory(path.join(runtimeRoot, crypto.randomUUID()));
-    try {
-      prepareHome(home, shared);
-      atomicWrite(path.join(home, 'auth.json'), text);
-      restoreArtifacts(home, artifacts);
-      const record = { version: 1, runId: crypto.randomUUID(), ownerPid: process.pid, profileId, home, nonce: crypto.randomBytes(32).toString('hex'), state: 'prepared' };
-      writeJson(path.join(this.root, 'launch.json'), { version: 1, cli: await this.cli(), shared });
-      writeJson(path.join(this.root, 'runtime.json'), record);
-      this.lastAuthHash = ''; return record;
-    } catch (error) { removeOwnedDirectory(runtimeRoot, home); throw error; }
+    const record = { version: 2, runId: crypto.randomUUID(), ownerPid: process.pid, profileId, home: shared, nonce: crypto.randomBytes(32).toString('hex'), state: 'prepared' };
+    writeJson(path.join(this.root, 'launch.json'), { version: 2, implementationVersion: '0.2.0', cli: await this.cli(), shared });
+    writeJson(path.join(this.root, 'runtime.json'), record);
+    this.lastAuthHash = ''; return record;
   }
+
   async enable() {
     if (!this.vault.list().length) throw new Error('Save at least one account first.');
     if (this.context.globalState.get('enabled')) throw new Error('Integration is already enabled. Use Switch Account.');
-    const answer = await vscode.window.showWarningMessage('Enabling integration reloads this VS Code window. Finish current Codex work and close other Codex clients first. Your original sign-in file will remain in place.', { modal: true }, 'Enable and reload');
+    const answer = await vscode.window.showWarningMessage('This version uses one stable Codex home for Windows sandbox setup and history. It switches the native active auth.json only after the old backend exits, with the previous sign-in backed up in encrypted SecretStorage and restored on Disable. On Windows it also refreshes open VS Code webviews once after Codex becomes idle to reconnect its pane; this can be disabled in Switchboard settings. Finish Codex work and close other clients before reloading.', { modal: true }, 'Enable and reload');
     if (answer !== 'Enable and reload') return;
     const selected = this.context.globalState.get('selected') || this.vault.list()[0].id;
-    await this.stop(); await this.prepare(selected);
+    await this.stop(); await this.ensureBroker(); await this.prepare(selected);
     const launcher = installLauncher(this.root, this.context.extensionPath);
     const config = vscode.workspace.getConfiguration('chatgpt');
     const previous = config.inspect('cliExecutable');
@@ -236,6 +278,7 @@ class Controller {
     this.reloadRequested = true;
   }
   async switchAccount() {
+    if (this.upgradeRequired) throw new Error('An older generated integration is still enabled. Disable Integration, reload VS Code, then Enable Integration to rebuild it before switching accounts.');
     const profile = await this.choose('Switch Codex account'); if (!profile) return;
     await this.vault.get(profile.id); // Check target before stopping the current backend.
     if (!this.context.globalState.get('enabled')) {
@@ -243,19 +286,24 @@ class Controller {
       vscode.window.showInformationMessage('Account selected. Run Enable Integration to use it in Codex.'); return;
     }
     await this.stop();
-    await this.prepare(profile.id);
     await this.context.globalState.update('selected', profile.id);
+    await this.ensureBroker();
+    await this.prepare(profile.id);
     this.reloadRequested = true;
   }
   async disable() {
     await this.stop();
+    if (await this.context.secrets.get('codex-switchboard.original-auth.v1')) {
+      if ((await codexProcesses()).length) throw new Error('Close other Codex clients before restoring the original active cache.');
+      await this.sharedAuth().restore();
+    }
+    await this.context.globalState.update('enabled', false);
     const config = vscode.workspace.getConfiguration('chatgpt');
     const launcher = this.context.globalState.get('launcher');
     if (config.inspect('cliExecutable')?.globalValue === launcher) {
       const previous = this.context.globalState.get('previousCli');
       await config.update('cliExecutable', previous?.present ? previous.value : undefined, vscode.ConfigurationTarget.Global);
     }
-    await this.context.globalState.update('enabled', false);
     this.reloadRequested = true;
   }
   async removeAccount() {
@@ -331,7 +379,9 @@ class Controller {
       `Runtime validation: ${validation || 'passed'}`,
       `Runtime: ${record ? exited ? 'exited; recoverable' : record.state : 'none'}`,
       `Shared home: ${this.shared()}`,
-      'Credentials: VS Code SecretStorage; official Codex uses a protected runtime auth.json.',
+      'Credentials: encrypted saved profiles and encrypted original backup; official Codex uses its standard active auth.json in the stable home.',
+      `Stable-home migration: ${this.upgradeRequired ? 'disable/re-enable required' : 'current'}`,
+      `Startup view recovery: ${this.viewRecoveryResult || 'not completed in this host'}`,
       'No token contents, email addresses, prompts, or environment variables are included.',
     ];
     await vscode.window.showTextDocument(await vscode.workspace.openTextDocument({ content: lines.join('\n'), language: 'markdown' }));
@@ -358,6 +408,16 @@ class Controller {
   async activate() {
     if (!vscode.workspace.isTrusted) return;
     privateDirectory(this.root);
+    const launchFile = path.join(this.root, 'launch.json');
+    const launch = fs.existsSync(launchFile) ? readJson(launchFile) : undefined;
+    if (this.context.globalState.get('enabled', false) && (launch?.version !== 2 || launch.implementationVersion !== '0.2.0')) {
+      this.upgradeRequired = true;
+      this.startupFailure = 'An older generated integration is still enabled. Disable it, reload VS Code, and enable the stable-home integration after current work finishes.';
+      this.startPersistenceTimer(); this.updateStatus();
+      vscode.window.showInformationMessage(this.startupFailure);
+      return;
+    }
+    if (this.context.globalState.get('enabled', false)) await this.ensureBroker();
     // The old host can still be shutting down when this one activates. Wait
     // before applying the single-window ownership check or touching its cache.
     let record = await this.startupRecord();
@@ -386,13 +446,15 @@ class Controller {
         if (reconnect) this.reloadRequested = true;
       });
     }
-    this.timer = setInterval(() => {
-      if (!this.busy) this.persist().catch(() => { this.status.tooltip = 'Sign-in could not be saved. Run Diagnostics before closing VS Code.'; });
-    }, 1000);
-    this.context.subscriptions.push({ dispose: () => clearInterval(this.timer) });
+    this.startPersistenceTimer();
+    if (enabled) this.startViewRecovery();
     this.updateStatus();
   }
-  async dispose() { clearInterval(this.timer); await this.persist(); }
+  async dispose() {
+    this.disposed = true;
+    clearInterval(this.timer);
+    try { await this.persist(); } finally { if (this.broker) { await this.broker.dispose(); this.broker = undefined; } }
+  }
 }
 
 async function activate(context) {
@@ -406,7 +468,7 @@ async function activate(context) {
     controller.updateStatus();
     vscode.window.showErrorMessage(`Codex Switchboard could not start: ${controller.startupFailure} Run Show Diagnostics.`);
   }
-  return { version: '0.1.2' };
+  return { version: '0.2.0' };
 }
 async function deactivate() { if (controller) { try { await controller.dispose(); } catch {} } }
 module.exports = { activate, deactivate, Controller };
