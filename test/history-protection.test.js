@@ -10,7 +10,7 @@ const ID = '01900000-0000-7000-8000-000000000001';
 const OTHER = '01900000-0000-7000-8000-000000000002';
 
 function homes(t) {
-  const root = temporary(t), source = path.join(root, 'source'), destination = path.join(root, 'destination');
+  const root = fs.realpathSync(temporary(t)), source = path.join(root, 'source'), destination = path.join(root, 'destination');
   fs.mkdirSync(source); fs.mkdirSync(destination);
   return { source, destination };
 }
