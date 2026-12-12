@@ -2,13 +2,13 @@
 
 A small, dependency-free VS Code companion for switching your own Codex accounts while retaining one local conversation history.
 
-**Status: experimental v0.2.1.** Automated tests and offline native-launcher checks are included. Windows acceptance testing has also exercised two real accounts, model replies through the Codex interface, shared-chat continuation, reloads, a cold start, and persistent sandbox setup. This does not certify subscription entitlements or other platforms. This is independent software, not an OpenAI product or endorsement.
+**Status: experimental v0.3.0.** Automated tests and offline native-launcher checks are included. Windows acceptance testing has also exercised two real accounts, model replies through the Codex interface, shared-chat continuation, reloads, a cold start, and persistent sandbox setup. This does not certify subscription entitlements or other platforms. This is independent software, not an OpenAI product or endorsement.
 
 ## What it does
 
 - Adds accounts through the **official Codex browser login**. No password form, token-pasting form, custom OAuth implementation, or API-key substitution.
 - Stores inactive sign-ins in **VS Code SecretStorage**, not JSON profile files or Settings Sync.
-- Uses the stable canonical Codex home for sandbox setup, configuration and history. The official Codex binary handles token refresh; Switchboard saves the latest credential cache before switching.
+- Uses the normal native home for its matching account and permanent private homes for other saved accounts, sharing sandbox setup, configuration and history. The official Codex binary handles token refresh; Switchboard saves the latest credential cache before switching.
 - Shares local sessions and the native SQLite store across accounts, including account-filtered history lists and searches.
 - Waits for an idle backend, closes it through stdin EOF, saves its refreshed credentials, prepares the chosen account, and reloads VS Code.
 - Imports other local Codex histories with a preview, content comparison, pre-change backups, and a write-ahead journal. On Windows, checks recent Defender event metadata before preview and again before applying changes; skips recently flagged paths and thread IDs.
@@ -19,12 +19,12 @@ There are **no runtime or development npm dependencies**, extension-authored out
 
 ## Install
 
-Requires desktop VS Code 1.96+, the official OpenAI Codex extension, and an available VS Code SecretStorage backend. The default supported setup is a **single local VS Code window on native Windows**. The same source includes macOS/Linux paths and CI coverage, but their real Codex integrations are not manually certified. Remote SSH/WSL/containers, the Codex desktop app, and simultaneous unmanaged CLI clients are outside v0.2 support.
+Requires desktop VS Code 1.96+, the official OpenAI Codex extension, and an available VS Code SecretStorage backend. The default supported setup is a **single local VS Code window on native Windows**. The same source includes macOS/Linux paths and CI coverage, but their real Codex integrations are not manually certified. Standalone native Codex CLI processes may remain running. Multiple managed VS Code windows, remote SSH/WSL/containers and the Codex desktop app remain outside the tested scope.
 
-1. Download `codex-switchboard-0.2.1.vsix` and its SHA-256 file from [Releases](https://github.com/xTnK/codex-switchboard/releases), or build the package yourself.
+1. Download `codex-switchboard-0.3.0.vsix` and its SHA-256 file from [Releases](https://github.com/xTnK/codex-switchboard/releases), or build the package yourself.
 2. In VS Code, run **Extensions: Install from VSIX** and select the package. Installation alone does not replace your Codex executable or import credentials.
 3. Run **Codex Switchboard: Add Account (Browser Login)** for each account. Give each a nickname and complete the official browser sign-in. A temporary terminal runs only `codex login`.
-4. Finish current Codex work and close other Codex clients/backends. Keep the VS Code window containing Switchboard open; its original backend exits normally during the reload.
+4. Finish work in this VS Code pane. Standalone Codex processes can keep running; Switchboard stops only its own managed backend.
 5. Run **Codex Switchboard: Enable Integration**. The window reloads using the selected account.
 6. Use the account label in the status bar or **Codex Switchboard: Switch Account**. The switch waits for work to finish and reloads the window; open a conversation from Codex history if its tab is not restored automatically.
 
@@ -32,7 +32,7 @@ Finish detached/background commands before switching; their lifetime is not guar
 
 Startup restores the last account you selected, including when a runtime cache needs to be recreated. It does not automatically choose another account based on subscription or quota. A stale cached selection is reconciled with the saved choice. Reloading the same account keeps its existing refreshed native cache in place. If the saved profile is missing, choose an account explicitly rather than silently falling back to another one.
 
-An optional **Save Existing Codex Sign-in** command reads the existing file-based `auth.json` into SecretStorage. It cannot import an OS-keyring-only sign-in. Browser login is preferred: reusing a copied refresh token concurrently in the original client can invalidate one of the copies. Enabling integration explicitly authorizes switching the canonical active `auth.json`. The prior cache is backed up in SecretStorage before the first write and restored on Disable, using its latest accepted credentials if that same account was used.
+An optional **Save Existing Codex Sign-in** command reads the normal file-based `auth.json` into SecretStorage. A matching normal-home account reuses that exact native cache instead of cloning refresh tokens. Other saved browser logins use permanent private homes. Switching never replaces the normal-home sign-in, so a standalone CLI stays on its account. Do not point standalone clients at Switchboard's private `.switchboard-profiles` directories or manually copy refresh-token caches between installations. Signing out or changing the normal-home account affects clients sharing that home; Switchboard detects identity mismatches before updating a saved profile.
 
 Use only accounts you are authorized to use. Two subscriptions do not merge billing, create an official pooled quota, or guarantee additional usable capacity. Switchboard does not bypass device, workspace, subscription, or usage restrictions.
 
@@ -40,11 +40,11 @@ Use only accounts you are authorized to use. Two subscriptions do not merge bill
 
 Inactive credential JSON and the optional official `cap_sid`/`installation_id` artifacts are stored through the VS Code `SecretStorage` API. They are encrypted according to VS Code's platform implementation; the extension does not implement its own encryption or synchronize secrets. Official installation identifiers are retained across switches rather than regenerated. Local profile metadata contains only a UUID, your nickname, and a hash used to detect account mismatches.
 
-The model backend always uses the canonical Codex home, including its normal `auth.json`. Before changing the active cache, the broker checks its launch ownership and selected profile. The launcher waits for other native Codex clients to close. An encrypted original-cache backup must succeed first. Cache writes use private same-volume staging and atomic replacement. An authenticated local broker returns readiness only; credentials never travel over the pipe.
+The native home is chosen before launch: reuse the normal home when its account matches the selected profile; otherwise use `<shared home>/.switchboard-profiles/<profile UUID>/`. These directories persist across switches. Conversations and SQLite storage are shared; existing Windows sandbox directories are linked without changing their ACLs. The authenticated broker validates profile, home, selection and live backend ownership before preparing credentials. It returns readiness only, never tokens.
 
 Windows staging/storage directories receive explicit ACLs for the current user, SYSTEM and local Administrators; Unix uses `0700` directories and `0600` files. Existing sandbox-directory permissions are preserved. The active file is a standard plaintext native Codex cache, protected at write time. Native Codex owns subsequent refresh writes. This does not protect against malware running as your user, administrators, or a compromised VS Code host.
 
-The extension serializes SecretStorage writes and checks account identity before updating a saved profile. A crash retains the canonical cache, original backup and journal for recovery. Recovery never deletes the canonical home or its sandbox/history. Older v0.1 temporary runtimes are saved before their owned directories are removed. Never share credentials, extension storage, full Codex homes, or history backups.
+The extension serializes SecretStorage writes and checks account identity before updating a saved profile. On clean backend exit, the final private cache is saved to SecretStorage before its auth files are removed. A crash or storage failure retains that private cache for recovery. Recovery never deletes the normal home, permanent profile homes or sandbox/history. Older v0.1 temporary runtimes are saved before their owned directories are removed. Never share credentials, extension storage, full Codex homes, or history backups.
 
 Account labels do not prove which account the server will accept. Parsed JWT identity is used only to prevent local profile mix-ups. OpenAI's official login and backend perform authentication.
 
@@ -56,7 +56,7 @@ A `.jsonl` under `sessions/` is a transcript written by official Codex, not the 
 
 ## Shared conversations and history import
 
-Both accounts use the same canonical home and native SQLite store. Inactive saved credentials remain separate; the native active cache changes when you switch. `thread/list` and `thread/search` requests have `currentAccountOnly` set to `false`; provider, project, source, archive and other filters are preserved. Switching accounts therefore intentionally exposes the same local history. Continuing a chat sends its relevant context to OpenAI under the selected account. Do not combine personal and employer/client history without authorization.
+Both accounts share local session directories and the native SQLite store. The normal-home sign-in is retained; other accounts use their own permanent native homes. `thread/list` and `thread/search` requests have `currentAccountOnly` set to `false`; provider, project, source, archive and other filters are preserved. Switching accounts therefore intentionally exposes the same local history. Continuing a chat sends its relevant context to OpenAI under the selected account. Do not combine personal and employer/client history without authorization.
 
 For histories already created in separate physical Codex homes, run **Import Conversation History** and select the other home. Close all other Codex clients first. The source is never modified.
 
@@ -79,7 +79,7 @@ Imports are bounded to 64 MiB per transcript, 128 MiB of scanned transcripts per
 
 `codexSwitchboard.sharedHome` and `codexSwitchboard.cliPath` are **user/machine settings**. Workspace values are ignored. Default shared home: `CODEX_HOME` or `~/.codex`. Default executable: the native binary bundled by `openai.chatgpt`. Do not change either setting with integration enabled.
 
-Configuration and Windows sandbox state stay in the canonical home. Native configuration writes persist normally across account switches and restarts. Sandbox, approval, model, provider and workspace restrictions are not overridden.
+Configuration stays in the canonical home. For a private home, writes apply through its native user-config path and publish back to the canonical file with a concurrent-change check. Existing Windows sandbox setup is shared through directory links. If no setup exists yet, complete official setup once; profile directories are retained across restarts. Sandbox, approval, model, provider and workspace restrictions are not overridden.
 
 Integration uses the development-only `chatgpt.cliExecutable` hook. Codex updates can break this contract. **Disable Integration** is the normal uninstall path. If the extension fails to load, remove only its own `chatgpt.cliExecutable` override in user settings, then reload VS Code. Do not delete a retained runtime until its refreshed credential cache has been recovered or you are prepared to sign in again.
 
@@ -115,13 +115,13 @@ The stable-home native smoke test additionally checks the v2 broker, applied acc
 node scripts/verify-stable-home.js /absolute/path/to/codex /absolute/path/to/Code
 ```
 
-**Upgrade from any v0.1 release:** finish current work, Disable Integration, install v0.2.1, reload VS Code, then Enable Integration and review the new active-cache confirmation. Saved profiles are retained. Installing a VSIX alone does not update the older generated launcher. v0.2 refuses to silently migrate an enabled old integration. The 0.2.1 diagnostics/import update is compatible with the 0.2.0 launcher and does not require another integration migration.
-
+**Upgrade from v0.1/v0.2, or repair a removed executable setting:** install v0.3.0, reload VS Code, and run **Enable Integration** after current pane work finishes. Existing profiles are retained. This rebuilds the copied launcher and repairs the setting even if old metadata says enabled. v0.3 Disable removes the executable override without restoring an old v0.2 cache over the standalone sign-in; the encrypted legacy backup is retained for manual recovery.
 
 ## Source review
 
 - [Credential validation and vault](src/auth.js)
-- [Stable active cache and encrypted original backup](src/shared-auth.js)
+- [Concurrent native account homes](src/concurrent-auth.js)
+- [Legacy v0.2 cache recovery](src/shared-auth.js)
 - [Authenticated local startup broker](src/broker.js)
 - [Windows ACLs, files and ownership](src/files.js)
 - [Official process lifecycle and shared-history routing](src/bridge.js)

@@ -19,7 +19,9 @@ rl.on('line', line => {
   } else if (['thread/list', 'thread/search'].includes(m.method)) {
     reply({ id: m.id, result: { observed: m.params } });
   } else if (m.method === 'config/value/write') {
-    fs.writeFileSync(m.params.filePath, 'model="synthetic-value"\n');
-    reply({ id: m.id, result: {} });
+    setTimeout(() => {
+      fs.writeFileSync(m.params.filePath, 'model="synthetic-value"\n');
+      reply({ id: m.id, result: {} });
+    }, m.params.value === 'delayed-test' ? 100 : 0);
   } else if (m.id !== undefined) reply({ id: m.id, result: {} });
 });

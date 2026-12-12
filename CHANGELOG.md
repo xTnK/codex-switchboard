@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.0 — 2026-12-12
+
+- Allow standalone native Codex processes during managed startup and account switches. Reuse a matching normal-home cache and isolate other accounts in permanent private homes, leaving the standalone sign-in unchanged.
+- Share conversation storage and existing Windows sandbox setup; persist private credentials before clean cache removal. Keep history import exclusive.
+- Repair removed executable settings and upgrade older generated launchers through Enable Integration; refresh executable discovery during prepared-host handoff.
+- Retain safe launcher failure reasons in Diagnostics and correct signal-exit handling.
+- Route private-home configuration writes through the native user-config path, serialize writes and reject conflicts with concurrent canonical edits.
+- Add production-launcher coexistence tests without bypasses, credential-isolation tests and live-account acceptance checks.
+
 ## 0.2.1 — 2026-12-07
 
 - Add read-only, bounded Windows Defender event checks for transcript detections, without opening chat bodies or changing antivirus settings.

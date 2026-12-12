@@ -7,7 +7,7 @@ async function recoverViews({ read, probe, refresh, stopped, pause = ms => new P
   let stable = 0, runId;
   while (now() < deadline && !stopped()) {
     const record = read();
-    if (record?.version === 2 && record.state === 'running') {
+    if ([2, 3].includes(record?.version) && record.state === 'running') {
       let status;
       try { status = await probe(record); } catch { stable = 0; }
       if (stopped()) return 'cancelled';

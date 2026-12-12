@@ -10,7 +10,7 @@
 
 `node scripts/verify-launcher.js <absolute Codex executable> <absolute Code executable>` additionally covers the complete compiled Windows launcher → Electron/Node bridge → official native backend chain. It expects initialize/account/config replies before stdin EOF and verifies the backend's actual launching-host PID. Only the temporary harness skips the unrelated-Codex-process scan, so it can run alongside an existing user session. It never changes production configuration or uses real credentials.
 
-`node scripts/verify-stable-home.js <absolute Codex executable> <absolute Code executable>` exercises the v2 launcher/broker path with synthetic accounts, stable sandbox-readiness state, shared history and encrypted-original restoration. Workspace discovery requires live authentication in newer native builds, so this offline check verifies applied cache identity rather than claiming synthetic accounts authenticate.
+`node scripts/verify-stable-home.js <absolute Codex executable> <absolute Code executable>` exercises the production v3 launcher/broker path with a separate native app-server kept running, synthetic accounts, unchanged standalone auth, configuration writes, stable sandbox readiness and shared history. It uses no process-scan bypass. Workspace discovery requires live authentication in newer native builds, so this offline check verifies applied cache identity rather than claiming synthetic accounts authenticate.
 
 `python scripts/package.py` builds a deterministic VSIX. Re-run it and compare the SHA-256, inspect the archive allowlist, and install it into an isolated VS Code profile before using real accounts.
 
@@ -38,6 +38,25 @@ The official pane did not automatically reopen its previously selected chat afte
 The active working conversation stayed in its separate home. Only the disposable fixture excluded that known unrelated backend from its process scan; production still refuses concurrent native clients. Real-account acceptance did not bypass the production credential, identity, busy-turn or backend-ownership checks. Refreshed credentials were preserved through the original profile’s SecretStorage API. The private fixture and its local reports are excluded from Git and the VSIX.
 
 The Windows frontend occasionally remained in its startup placeholder despite successful native initialization. VS Code’s Reload Webviews command recovered it; startup recovery now performs that command once after stable idle. The command affects all open webviews, is configurable, and skips active work. Treat this as a compatibility workaround for the official extension’s restored-view behavior, not a public integration contract.
+
+## v0.3 coexistence acceptance — 2026-12-12
+
+80 automated tests pass on the local Windows machine. The production launcher smoke
+passed against CLI 0.171.0-alpha.13.2 and 0.177.3 without process-scan bypasses,
+including private-home user-config writes. Regression tests cover preservation of
+standalone credentials, same-account native-cache reuse, private cache persistence
+and cleanup failures, changed standalone sign-ins, detached-setting repair, legacy
+backup handling, and concurrent configuration edits.
+
+Two real saved accounts completed Main → Second → Main model replies in one native
+conversation while the user's existing standalone CLI and working VS Code backend
+remained running. The normal-home account identity stayed unchanged. The disposable
+VS Code profile also passed Main reload, switch to Second, Second reload, return to
+Main, and cold startup; both selected identities matched the native cache and the
+Windows setup prompt stayed absent. A read-only native sandbox command also completed successfully under the private Second account home. Observed UI readiness was about 9–12 seconds.
+Only the disposable fixture adds observers; no process guards or identity checks
+were bypassed. Source, fixtures, credentials and private reports remain separate.
+These results do not certify multi-window managed use or all macOS/Linux behavior.
 
 ## 0.2.1 transcript-protection checks
 

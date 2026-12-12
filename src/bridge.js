@@ -3,11 +3,12 @@ const fs = require('node:fs');
 const path = require('node:path');
 const net = require('node:net');
 const { spawn } = require('node:child_process');
-const { readJson, writeJson, acquireLock, inside, privateDirectory } = require('./files');
+const { readJson, writeJson, acquireLock, inside, privateDirectory, regular, atomicWrite } = require('./files');
 const { endpoint, authorized } = require('./transport');
-const { codexArgs, syncConfig } = require('./home');
+const { codexArgs, syncConfig, configDigest } = require('./home');
 const { codexProcesses, parentPid } = require('./processes');
 const { activateFromHost } = require('./broker');
+const { failureReason } = require('./failures');
 
 class Activity {
   constructor() { this.pending = new Map(); this.serverRequests = new Set(); this.active = new Set(); this.unsafe = false; }
@@ -33,7 +34,7 @@ class Activity {
   idle() { return !this.unsafe && !this.pending.size && !this.serverRequests.size && !this.active.size; }
 }
 
-// Server bytes are forwarded unchanged; inspection never logs prompts, results or tokens.
+// JSONL inspection never logs prompts, results or tokens.
 class Lines {
   constructor(onLine, onUnsafe, limit = 32 * 1024 * 1024) { this.buffer = ''; this.onLine = onLine; this.onUnsafe = onUnsafe; this.limit = limit; }
   push(chunk) {
@@ -43,7 +44,7 @@ class Lines {
       const line = this.buffer.slice(0, index); this.buffer = this.buffer.slice(index + 1);
       if (!line.trim()) continue;
       if (line.length > this.limit) { this.onUnsafe(); continue; }
-      try { this.onLine(JSON.parse(line)); } catch { this.onUnsafe(); }
+      try { this.onLine(JSON.parse(line), line); } catch { this.onUnsafe(); }
     }
     if (this.buffer.length > this.limit) { this.buffer = ''; this.onUnsafe(); }
   }
@@ -74,7 +75,10 @@ async function run(root, args, options = {}) {
     }
     await new Promise(resolve => setTimeout(resolve, 100));
   }
-  const validHome = current && (current.version === 2 ? path.resolve(current.home) === path.resolve(launch.shared) : inside(path.join(launch.shared, '.switchboard-runtime'), current.home));
+  const isSame = (a, b) => typeof a === 'string' && path.relative(path.resolve(a), path.resolve(b)) === '';
+  const validHome = current && (current.version === 3
+    ? /^[0-9a-f-]{36}$/i.test(current.profileId) && [launch.shared, path.join(launch.shared, '.switchboard-profiles', current.profileId)].some(home => isSame(current.home, home))
+    : current.version === 2 ? isSame(current.home, launch.shared) : inside(path.join(launch.shared, '.switchboard-runtime'), current.home));
   if (!releaseClaim || current?.state !== 'prepared' || !validHome) {
     if (releaseClaim) releaseClaim();
     throw new Error('No prepared account runtime. Run Codex Switchboard: Switch Account.');
@@ -87,7 +91,7 @@ async function run(root, args, options = {}) {
   let exitResolve;
   const exitPromise = new Promise(resolve => { exitResolve = resolve; });
   const record = { ...current, pid: process.pid, endpoint: endpoint(root, current.nonce), state: 'starting' };
-  const pendingConfig = new Set();
+  const pendingConfig = new Map();
   const close = () => {
     if (finalized) return; finalized = true;
     const latest = readJson(path.join(root, 'runtime.json'));
@@ -103,7 +107,7 @@ async function run(root, args, options = {}) {
     writeJson(path.join(root, 'runtime.json'), record);
     releaseClaim(); releaseClaim = undefined;
     if (process.platform !== 'win32') privateDirectory(path.dirname(record.endpoint));
-    if (!options.skipProcessCheck) {
+    if (current.version !== 3 && !options.skipProcessCheck) {
       let other = await codexProcesses();
       for (let attempt = 0; other.length && attempt < 20; attempt++) {
         await new Promise(resolve => setTimeout(resolve, 250));
@@ -111,35 +115,68 @@ async function run(root, args, options = {}) {
       }
       if (other.length) throw new Error('Another Codex native process is running. Close other Codex CLI/app/IDE sessions before starting Switchboard.');
     }
-    if (current.version === 2) await activateFromHost(root, record.ownerPid, current.profileId);
+    if ([2, 3].includes(current.version)) await activateFromHost(root, record.ownerPid, current.profileId);
+    if (current.version === 3) {
+      const fresh = readJson(path.join(root, 'launch.json'));
+      if (!path.isAbsolute(fresh.cli) || !isSame(fresh.shared, launch.shared)) throw new Error('Runtime ownership is invalid. No backend was launched.');
+      launch.cli = fresh.cli;
+    }
+    const isolated = !isSame(current.home, launch.shared);
     child = spawn(launch.cli, codexArgs(args, current.home, launch.shared), {
       stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true,
       env: { ...cleanEnvironment(), CODEX_HOME: current.home },
     });
     child.stdin.on('error', () => { activity.unsafe = true; });
-    child.once('error', () => { exited = true; activity.unsafe = true; exitResolve(1); });
-    child.once('exit', code => { exited = true; exitResolve(code || 0); });
-    const output = new Lines(message => {
+    child.once('error', error => { writeJson(path.join(root, 'startup-failure.json'), { runId: record.runId, reason: failureReason(error) }); exited = true; activity.unsafe = true; exitResolve(1); });
+    child.once('exit', (code, signal) => { exited = true; exitResolve(signal ? 1 : code ?? 1); });
+    const configQueue = [];
+    const isConfig = message => isolated && ['config/value/write', 'config/batchWrite'].includes(message.method);
+    const forward = message => {
+      try {
+      if (isolated && ['config/value/write', 'config/batchWrite'].includes(message.method)) {
+        message.params ||= {};
+        if (!message.params.filePath || [path.join(current.home, 'config.toml'), path.join(launch.shared, 'config.toml')].includes(path.resolve(message.params.filePath))) {
+          // Native Codex only permits writes to its own user-config path.
+          // Apply there, then publish to the shared config if it is unchanged.
+          const baseline = syncConfig(current.home, launch.shared);
+          message.params.filePath = path.join(current.home, 'config.toml');
+          pendingConfig.set(JSON.stringify(message.id), baseline);
+        }
+      }
+        if (!child.stdin.write(`${JSON.stringify(message)}\n`)) process.stdin.pause();
+      } catch {
+        const response = { id: message.id, error: { code: -32000, message: 'The shared configuration could not be prepared. Reload configuration and retry.' } };
+        activity.fromServer(response); process.stdout.write(JSON.stringify(response) + '\n');
+      }
+    };
+    const output = new Lines((message, originalLine) => {
       activity.fromServer(message);
-      if (message.id !== undefined && !message.method && pendingConfig.delete(JSON.stringify(message.id)) && !message.error && current.version !== 2) syncConfig(current.home, launch.shared);
+      const key = JSON.stringify(message.id);
+      if (message.id !== undefined && !message.method && pendingConfig.has(key)) {
+        const baseline = pendingConfig.get(key); pendingConfig.delete(key);
+        if (!message.error) {
+          try {
+            if (configDigest(launch.shared) !== baseline) throw new Error('conflict');
+            const file = path.join(current.home, 'config.toml'); regular(file);
+            atomicWrite(path.join(launch.shared, 'config.toml'), fs.readFileSync(file));
+          } catch {
+            delete message.result;
+            message.error = { code: -32000, message: 'The canonical Codex configuration changed or could not be saved. Reload configuration and retry.' };
+            try { syncConfig(current.home, launch.shared); } catch { activity.unsafe = true; }
+            originalLine = JSON.stringify(message);
+          }
+        }
+      }
+      if (!process.stdout.write(originalLine + '\n')) child.stdout.pause();
+      if (!pendingConfig.size && configQueue.length) forward(configQueue.shift());
     }, () => { activity.unsafe = true; });
     child.stdout.setEncoding('utf8');
-    child.stdout.on('data', chunk => {
-      output.push(chunk);
-      if (!process.stdout.write(chunk)) child.stdout.pause();
-    });
+    child.stdout.on('data', chunk => output.push(chunk));
     process.stdout.on('drain', () => child.stdout.resume());
     const input = new Lines(message => {
       if (stopping || ['account/login/start', 'account/login/cancel', 'account/logout'].includes(message.method)) {
         if (message.id !== undefined) process.stdout.write(`${JSON.stringify({ id: message.id, error: { code: -32000, message: stopping ? 'Switchboard is changing accounts. The VS Code window will reload.' : 'Use Codex Switchboard account commands, or disable integration before changing the Codex sign-in.' } })}\n`);
         return;
-      }
-      if (current.version !== 2 && ['config/value/write', 'config/batchWrite'].includes(message.method)) {
-        message.params ||= {};
-        if (!message.params.filePath || path.resolve(message.params.filePath) === path.join(current.home, 'config.toml')) {
-          message.params.filePath = path.join(launch.shared, 'config.toml');
-          pendingConfig.add(JSON.stringify(message.id));
-        }
       }
       if (['thread/list', 'thread/search'].includes(message.method)) {
         message.params ||= {};
@@ -148,7 +185,8 @@ async function run(root, args, options = {}) {
         message.params.currentAccountOnly = false;
       }
       activity.fromClient(message);
-      if (!child.stdin.write(`${JSON.stringify(message)}\n`)) process.stdin.pause();
+      if (isConfig(message) && pendingConfig.size) configQueue.push(message);
+      else forward(message);
     }, () => { activity.unsafe = true; });
     process.stdin.setEncoding('utf8');
     process.stdin.on('data', chunk => input.push(chunk));
@@ -192,6 +230,7 @@ async function run(root, args, options = {}) {
     close();
     return code;
   } catch (error) {
+    writeJson(path.join(root, 'startup-failure.json'), { runId: record.runId, reason: failureReason(error) });
     if (releaseClaim) { releaseClaim(); releaseClaim = undefined; }
     process.stdin.destroy();
     if (child && !exited) { child.stdin.end(); await exitPromise; }
@@ -206,9 +245,9 @@ function cleanEnvironment() {
   return env;
 }
 
-if (require.main === module) run(process.argv[2], process.argv.slice(3)).then(code => { process.exitCode = code; }).catch(() => {
+if (require.main === module) run(process.argv[2], process.argv.slice(3)).then(code => { process.exitCode = code; }).catch(error => {
   // Never echo errors containing paths, command output, JSON, or tokens here.
-  process.stderr.write('Codex Switchboard could not start safely. Run Codex Switchboard: Show Diagnostics.\n');
+  process.stderr.write(`Codex Switchboard could not start: ${failureReason(error)} Run Codex Switchboard: Show Diagnostics.\n`);
   process.exitCode = 1;
 });
 

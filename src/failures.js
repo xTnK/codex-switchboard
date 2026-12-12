@@ -5,6 +5,11 @@
 function failureReason(error) {
   const message = typeof error?.message === 'string' ? error.message : '';
   const reasons = [
+    ['Another Codex native process is running', 'A legacy integration refused another Codex client. Run Enable Integration to upgrade.'],
+    ['The standalone sign-in changed before startup', 'The standalone sign-in changed during startup. Select the saved account again.'],
+    ['No prepared account runtime', 'No account launch was prepared. Run Enable Integration or select the saved account again.'],
+    ['The Switchboard startup broker did not become ready', 'The VS Code startup broker did not become ready. Reload this window.'],
+    ['The selected sign-in could not be prepared safely', 'The selected sign-in could not be prepared safely. Open Diagnostics for the host failure.'],
     ['Another VS Code window owns', 'Another VS Code window currently owns the managed backend.'],
     ['The previous launcher is still exiting', 'The previous Codex launcher has not exited yet.'],
     ['Another managed Codex backend is still running', 'The managed launcher is still running; its recovery cache was retained.'],

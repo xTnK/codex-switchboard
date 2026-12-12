@@ -16,6 +16,7 @@ const { planImport, applyImport, planSignature } = require('./history');
 const { Rpc } = require('./rpc');
 const { failureReason } = require('./failures');
 const { SharedAuth } = require('./shared-auth');
+const { ConcurrentAuth } = require('./concurrent-auth');
 const { startBroker } = require('./broker');
 const { recoverViews } = require('./view-recovery');
 const { historyProtection } = require('./history-protection');
@@ -35,14 +36,28 @@ class Controller {
     if (!this.nativeAuth || this.nativeAuth.shared !== this.shared()) this.nativeAuth = new SharedAuth(this.root, this.shared(), this.vault, this.context.secrets);
     return this.nativeAuth;
   }
+  concurrentAuth() {
+    if (!this.concurrent || this.concurrent.shared !== this.shared()) this.concurrent = new ConcurrentAuth(this.shared(), this.vault);
+    return this.concurrent;
+  }
   async ensureBroker() {
     if (this.broker) return;
     this.broker = await startBroker(this.root, async profileId => {
       const record = this.checkedRecord();
-      if (!this.context.globalState.get('enabled', false) || !record || record.version !== 2 || record.state !== 'starting' || record.ownerPid !== process.pid || record.profileId !== profileId || this.context.globalState.get('selected') !== profileId) throw new Error('Activation does not match the current managed launch.');
+      if (!this.context.globalState.get('enabled', false) || !record || ![2, 3].includes(record.version) || record.state !== 'starting' || record.ownerPid !== process.pid || record.profileId !== profileId || this.context.globalState.get('selected') !== profileId) throw new Error('Activation does not match the current managed launch.');
       const lock = readJson(path.join(this.root, 'backend.lock'));
       if (lock.pid !== record.pid || !alive(lock.pid)) throw new Error('Activation has no live managed backend lease.');
-      await this.sharedAuth().activate(profileId);
+      try {
+        if (record.version === 3) {
+          const launch = readJson(path.join(this.root, 'launch.json'));
+          // Resolve from the CURRENT official extension, even when a waiting
+          // launcher claimed metadata prepared before an extension update.
+          const cli = await this.cli();
+          writeJson(path.join(this.root, 'launch.json'), { ...launch, cli });
+          await this.concurrentAuth().activate(profileId, record.home);
+        }
+        else await this.sharedAuth().activate(profileId);
+      } catch (error) { this.startupFailure = failureReason(error); throw error; }
     });
   }
   startPersistenceTimer() {
@@ -68,7 +83,9 @@ class Controller {
   }
   checkedRecord() {
     const record = this.record();
-    const validHome = !record || (record.version === 2 ? path.resolve(record.home) === this.shared() : inside(path.join(this.shared(), '.switchboard-runtime'), record.home));
+    let validHome = true;
+    if (record?.version === 3) { try { this.concurrentAuth().validate(record.profileId, record.home); } catch { validHome = false; } }
+    else validHome = !record || (record.version === 2 ? path.resolve(record.home) === this.shared() : inside(path.join(this.shared(), '.switchboard-runtime'), record.home));
     if (record && (!validHome || !this.vault.list().some(p => p.id === record.profileId))) throw new Error('Runtime ownership is invalid. No credentials were read or changed.');
     if (record?.ownerPid && record.ownerPid !== process.pid && this.ownerActive(record)) throw new Error('Another VS Code window owns this account runtime. Use Switchboard in that window. One managed window is supported.');
     return record;
@@ -78,7 +95,7 @@ class Controller {
     // Electron may keep an extension-host process alive well after deactivate.
     // v2 releases its broker only AFTER final credential persistence completes.
     // Its released lease, rather than a lingering PID, permits the handoff.
-    return record.version !== 2 || fs.existsSync(path.join(this.root, `broker-${record.ownerPid}.json`));
+    return ![2, 3].includes(record.version) || fs.existsSync(path.join(this.root, `broker-${record.ownerPid}.json`));
   }
   async startupRecord(timeoutMs = 15000) {
     const deadline = Date.now() + timeoutMs;
@@ -106,7 +123,7 @@ class Controller {
   updateStatus() {
     const profile = this.vault.list().find(p => p.id === this.context.globalState.get('selected'));
     const enabled = this.context.globalState.get('enabled', false);
-    this.status.text = `$(account) ${enabled ? profile?.label || 'Choose Codex account' : 'Codex Switchboard (off)'}`;
+    this.status.text = `$(account) ${enabled ? this.detached ? 'Codex Switchboard (disconnected)' : profile?.label || 'Choose Codex account' : 'Codex Switchboard (off)'}`;
     this.status.tooltip = this.upgradeRequired ? 'Finish current work, disable integration, reload VS Code, then enable the stable-home integration.' : 'Choose a saved Codex account. Switches wait for idle and reload this window.';
     this.status.show();
   }
@@ -198,7 +215,8 @@ class Controller {
   persist(record) {
     const next = this.saving.catch(() => {}).then(async () => {
       record ||= this.checkedRecord();
-      if (!record) return;
+      if (!record || record.state === 'prepared') return;
+      if (record.version === 3) { await this.concurrentAuth().persist(record.profileId, record.home); return; }
       if (record.version === 2) { await this.sharedAuth().persist(record.profileId); return; }
       if (!fs.existsSync(path.join(record.home, 'auth.json'))) return;
       const auth = readAuth(path.join(record.home, 'auth.json'));
@@ -215,19 +233,26 @@ class Controller {
     const lock = path.join(this.root, 'backend.lock');
     if (fs.existsSync(lock) && alive(readJson(lock).pid)) throw new Error('Backend lock still belongs to a running process.');
     await this.persist(record); // Do not delete a refreshed token until the vault write succeeds.
-    if (record.version !== 2) removeOwnedDirectory(path.join(this.shared(), '.switchboard-runtime'), record.home);
+    if (record.version === 3 && (record.state !== 'prepared' || path.relative(this.shared(), record.home) !== '')) await this.concurrentAuth().release(record.profileId, record.home);
+    if (![2, 3].includes(record.version)) removeOwnedDirectory(path.join(this.shared(), '.switchboard-runtime'), record.home);
     fs.unlinkSync(path.join(this.root, 'runtime.json'));
     if (fs.existsSync(lock)) fs.unlinkSync(lock);
     this.lastAuthHash = '';
   }
   async stop() {
-    const record = this.checkedRecord();
+    let record = this.checkedRecord();
     if (!record) return;
     if (record.state === 'prepared' || record.state === 'exited' || !alive(record.pid)) return this.recover();
     await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: 'Waiting for Codex to finish before changing accounts', cancellable: true }, async (_, cancellation) => {
       const end = Date.now() + 120000;
       while (Date.now() < end) {
         if (cancellation.isCancellationRequested) throw new Error('Account switch cancelled.');
+        record = this.checkedRecord();
+        if (!record) return;
+        if (record.state === 'exited' || !alive(record.pid)) { await this.recover(); return; }
+        // A launcher publishes starting metadata before its control pipe is
+        // listening. Do not mistake that normal startup interval for a crash.
+        if (record.state === 'starting') { await new Promise(resolve => setTimeout(resolve, 100)); continue; }
         const status = await control(record, 'status');
         if (status.idle) {
           const result = await control(record, 'stop');
@@ -252,34 +277,40 @@ class Controller {
     }
     await this.vault.get(profileId);
     const shared = this.shared(); fs.mkdirSync(shared, { recursive: true });
-    const record = { version: 2, runId: crypto.randomUUID(), ownerPid: process.pid, profileId, home: shared, nonce: crypto.randomBytes(32).toString('hex'), state: 'prepared' };
-    writeJson(path.join(this.root, 'launch.json'), { version: 2, implementationVersion: '0.2.0', cli: await this.cli(), shared });
+    const home = await this.concurrentAuth().choose(profileId);
+    const record = { version: 3, runId: crypto.randomUUID(), ownerPid: process.pid, profileId, home, nonce: crypto.randomBytes(32).toString('hex'), state: 'prepared' };
+    writeJson(path.join(this.root, 'launch.json'), { version: 3, implementationVersion: '0.3.0', cli: await this.cli(), shared });
     writeJson(path.join(this.root, 'runtime.json'), record);
     this.lastAuthHash = ''; return record;
   }
 
   async enable() {
     if (!this.vault.list().length) throw new Error('Save at least one account first.');
-    if (this.context.globalState.get('enabled')) throw new Error('Integration is already enabled. Use Switch Account.');
-    const answer = await vscode.window.showWarningMessage('This version uses one stable Codex home for Windows sandbox setup and history. It switches the native active auth.json only after the old backend exits, with the previous sign-in backed up in encrypted SecretStorage and restored on Disable. On Windows it also refreshes open VS Code webviews once after Codex becomes idle to reconnect its pane; this can be disabled in Switchboard settings. Finish Codex work and close other clients before reloading.', { modal: true }, 'Enable and reload');
+    const wasEnabled = this.context.globalState.get('enabled', false);
+    const setting = vscode.workspace.getConfiguration('chatgpt').inspect('cliExecutable')?.globalValue;
+    const current = this.checkedRecord();
+    if (wasEnabled && !this.upgradeRequired && setting && setting === this.context.globalState.get('launcher') && current?.state === 'running' && alive(current.pid)) throw new Error('Integration is already enabled. Use Switch Account.');
+    const answer = await vscode.window.showWarningMessage('Switchboard can now run alongside standalone Codex. It leaves the normal home sign-in in place and uses permanent private homes for other accounts, sharing local chats and Windows sandbox setup. Finish work in this VS Code pane before reloading. Other standalone processes are left running.', { modal: true }, 'Enable and reload');
     if (answer !== 'Enable and reload') return;
     const selected = this.context.globalState.get('selected') || this.vault.list()[0].id;
     await this.stop(); await this.ensureBroker(); await this.prepare(selected);
     const launcher = installLauncher(this.root, this.context.extensionPath);
     const config = vscode.workspace.getConfiguration('chatgpt');
     const previous = config.inspect('cliExecutable');
-    await this.context.globalState.update('previousCli', { present: previous?.globalValue !== undefined, value: previous?.globalValue ?? null });
+    if (!wasEnabled) await this.context.globalState.update('previousCli', { present: previous?.globalValue !== undefined, value: previous?.globalValue ?? null });
     await this.context.globalState.update('launcher', launcher);
     await this.context.globalState.update('selected', selected);
     // Codex reacts to cliExecutable changes immediately. Commit the handoff
     // state first so a new host cannot recover it as a disabled integration.
     await this.context.globalState.update('enabled', true);
+    this.upgradeRequired = false;
+    this.detached = false;
     try { await config.update('cliExecutable', launcher, vscode.ConfigurationTarget.Global); }
     catch (error) { await this.context.globalState.update('enabled', false); throw error; }
     this.reloadRequested = true;
   }
   async switchAccount() {
-    if (this.upgradeRequired) throw new Error('An older generated integration is still enabled. Disable Integration, reload VS Code, then Enable Integration to rebuild it before switching accounts.');
+    if (this.upgradeRequired || this.detached) throw new Error('Run Enable Integration to upgrade or restore the managed launcher before switching accounts.');
     const profile = await this.choose('Switch Codex account'); if (!profile) return;
     await this.vault.get(profile.id); // Check target before stopping the current backend.
     if (!this.context.globalState.get('enabled')) {
@@ -293,8 +324,9 @@ class Controller {
     this.reloadRequested = true;
   }
   async disable() {
+    const version = this.checkedRecord()?.version || (fs.existsSync(path.join(this.root, 'launch.json')) && readJson(path.join(this.root, 'launch.json')).version);
     await this.stop();
-    if (await this.context.secrets.get('codex-switchboard.original-auth.v1')) {
+    if (version !== 3 && await this.context.secrets.get('codex-switchboard.original-auth.v1')) {
       if ((await codexProcesses()).length) throw new Error('Close other Codex clients before restoring the original active cache.');
       await this.sharedAuth().restore();
     }
@@ -380,15 +412,18 @@ class Controller {
     const homes = [this.shared()];
     try { homes.push(fs.realpathSync(this.shared())); } catch { /* A new home need not exist yet. */ }
     const protection = await historyProtection([...new Set(homes)]);
+    const failureFile = path.join(this.root, 'startup-failure.json');
+    const failure = fs.existsSync(failureFile) ? readJson(failureFile) : undefined;
     const lines = [
       '# Codex Switchboard diagnostics', '',
       `Integration: ${this.context.globalState.get('enabled') ? 'enabled' : 'disabled'}`,
       `Saved accounts: ${this.vault.list().length}`,
       `Startup: ${this.startupFailure || 'No startup failure recorded in this host.'}`,
+      `Last launcher failure: ${failure?.runId === record?.runId ? failure.reason : 'none for this runtime'}`,
       `Runtime validation: ${validation || 'passed'}`,
       `Runtime: ${record ? exited ? 'exited; recoverable' : record.state : 'none'}`,
       `Shared home: ${this.shared()}`,
-      'Credentials: encrypted saved profiles and encrypted original backup; official Codex uses its standard active auth.json in the stable home.',
+      'Credentials: normal-home sign-in retained for standalone clients; matching profiles reuse it, other profiles use permanent private homes and encrypted SecretStorage.',
       `Stable-home migration: ${this.upgradeRequired ? 'disable/re-enable required' : 'current'}`,
       `Startup view recovery: ${this.viewRecoveryResult || 'not completed in this host'}`,
       `Windows Security event history: ${protection.status}`,
@@ -427,12 +462,19 @@ class Controller {
     privateDirectory(this.root);
     const launchFile = path.join(this.root, 'launch.json');
     const launch = fs.existsSync(launchFile) ? readJson(launchFile) : undefined;
-    if (this.context.globalState.get('enabled', false) && (launch?.version !== 2 || launch.implementationVersion !== '0.2.0')) {
+    if (this.context.globalState.get('enabled', false) && (launch?.version !== 3 || launch.implementationVersion !== '0.3.0')) {
       this.upgradeRequired = true;
-      this.startupFailure = 'An older generated integration is still enabled. Disable it, reload VS Code, and enable the stable-home integration after current work finishes.';
+      this.startupFailure = 'An older generated integration is still enabled. Run Enable Integration after current VS Code work finishes to upgrade or repair it. Standalone Codex can keep running.';
       this.startPersistenceTimer(); this.updateStatus();
       vscode.window.showInformationMessage(this.startupFailure);
       return;
+    }
+    const configured = vscode.workspace.getConfiguration('chatgpt').inspect('cliExecutable')?.globalValue;
+    const launcher = this.context.globalState.get('launcher');
+    this.detached = Boolean(this.context.globalState.get('enabled', false) && launcher && configured !== launcher);
+    if (this.detached) {
+      this.startupFailure = 'The Switchboard executable setting was removed or replaced. Run Enable Integration to restore it; standalone Codex is unaffected.';
+      this.updateStatus(); return;
     }
     if (this.context.globalState.get('enabled', false)) await this.ensureBroker();
     // The old host can still be shutting down when this one activates. Wait
@@ -456,6 +498,9 @@ class Controller {
         }
         if (enabled && !record) await this.prepare(selected);
         else if (record?.state === 'prepared' && record.ownerPid !== process.pid) {
+          // Extension updates can remove the executable saved before reload.
+          const latestLaunch = readJson(path.join(this.root, 'launch.json'));
+          writeJson(path.join(this.root, 'launch.json'), { ...latestLaunch, cli: await this.cli() });
           writeJson(path.join(this.root, 'runtime.json'), { ...record, ownerPid: process.pid });
         }
         // A stale, already-running account needs a fresh frontend connection.
@@ -485,7 +530,7 @@ async function activate(context) {
     controller.updateStatus();
     vscode.window.showErrorMessage(`Codex Switchboard could not start: ${controller.startupFailure} Run Show Diagnostics.`);
   }
-  return { version: '0.2.1' };
+  return { version: '0.3.0' };
 }
 async function deactivate() { if (controller) { try { await controller.dispose(); } catch {} } }
 module.exports = { activate, deactivate, Controller };

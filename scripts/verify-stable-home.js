@@ -8,7 +8,7 @@ const assert = require('node:assert/strict');
 const { privateDirectory, writeJson, readJson } = require('../src/files');
 const { installLauncher } = require('../src/launcher');
 const { startBroker } = require('../src/broker');
-const { SharedAuth } = require('../src/shared-auth');
+const { ConcurrentAuth } = require('../src/concurrent-auth');
 const { Vault } = require('../src/auth');
 const { Rpc } = require('../src/rpc');
 
@@ -22,7 +22,7 @@ async function verify() {
   const cli = process.argv[2], node = process.argv[3] || process.execPath;
   if (!cli || !path.isAbsolute(cli) || !path.isAbsolute(node)) throw new Error('Pass the absolute official Codex executable and optional VS Code/Electron executable.');
   const root = privateDirectory(fs.mkdtempSync(path.join(os.tmpdir(), 'switchboard-stable-')));
-  let rpc, broker;
+  let rpc, broker, standalone;
   delete process.env.OPENAI_API_KEY; delete process.env.CODEX_API_KEY;
   for (const name of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) process.env[name] = 'http://127.0.0.1:9';
   process.env.NO_PROXY = ''; process.env.no_proxy = '';
@@ -31,9 +31,9 @@ async function verify() {
     const data = new Map(), metadata = new Map();
     const secrets = { async get(k) { return data.get(k); }, async store(k, v) { data.set(k, v); }, async delete(k) { data.delete(k); } };
     const state = { get(k, fallback) { return metadata.has(k) ? metadata.get(k) : fallback; }, async update(k, v) { metadata.set(k, v); } };
-    const vault = new Vault(secrets, state), manager = new SharedAuth(root, shared, vault, secrets);
+    const vault = new Vault(secrets, state), manager = new ConcurrentAuth(shared, vault);
     const main = await vault.add('Main', syntheticAuth('main')), second = await vault.add('Second', syntheticAuth('second'));
-    const original = syntheticAuth('original'); fs.writeFileSync(path.join(shared, 'auth.json'), original);
+    const original = syntheticAuth('main'); fs.writeFileSync(path.join(shared, 'auth.json'), original);
     fs.writeFileSync(path.join(shared, 'config.toml'), 'model_provider="openai"\n');
     fs.mkdirSync(path.join(shared, '.sandbox')); fs.writeFileSync(path.join(shared, '.sandbox/stability-sentinel'), 'preserve');
     const folder = path.join(shared, 'sessions', '2026', '12', '06'); fs.mkdirSync(folder, { recursive: true });
@@ -47,35 +47,40 @@ async function verify() {
     broker = await startBroker(root, async profileId => {
       const record = readJson(path.join(root, 'runtime.json'));
       assert.equal(record.ownerPid, process.pid); assert.equal(record.profileId, profileId); assert.equal(record.state, 'starting');
-      await manager.activate(profileId);
+      await manager.activate(profileId, record.home);
     });
-    writeJson(path.join(root, 'launch.json'), { version: 2, implementationVersion: '0.2.0', cli, shared });
-    const fixture = path.join(root, 'fixture'), src = path.join(fixture, 'src'); fs.mkdirSync(src, { recursive: true });
-    fs.copyFileSync(path.resolve(__dirname, '../src/windows-launcher.cs'), path.join(src, 'windows-launcher.cs'));
-    const bridge = path.resolve(__dirname, '../src/bridge.js');
-    fs.writeFileSync(path.join(src, 'bridge.js'), `require(${JSON.stringify(bridge)}).run(process.argv[2],process.argv.slice(3),{skipProcessCheck:true}).then(c=>{process.exitCode=c}).catch(()=>{process.exitCode=1});\n`);
-    const launcher = installLauncher(root, fixture, node);
+    writeJson(path.join(root, 'launch.json'), { version: 3, implementationVersion: '0.3.0', cli, shared });
+    const launcher = installLauncher(root, path.resolve(__dirname, '..'), node);
+    const standaloneHome = privateDirectory(path.join(root, 'standalone'));
+    standalone = new Rpc(cli, standaloneHome, standaloneHome); await standalone.initialize();
     let readiness;
     for (const profile of [main, second, main]) {
-      writeJson(path.join(root, 'runtime.json'), { version: 2, state: 'prepared', ownerPid: 0, profileId: profile.id, home: shared, runId: crypto.randomUUID(), nonce: crypto.randomBytes(32).toString('hex') });
-      rpc = new Rpc(launcher, shared, shared, { onError: (error, method) => console.error(`Synthetic ${method}: ${error.message}`) }); await rpc.initialize();
+      const home = await manager.choose(profile.id);
+      writeJson(path.join(root, 'runtime.json'), { version: 3, state: 'prepared', ownerPid: 0, profileId: profile.id, home, runId: crypto.randomUUID(), nonce: crypto.randomBytes(32).toString('hex') });
+      rpc = new Rpc(launcher, home, shared, { onError: (error, method) => console.error(`Synthetic ${method}: ${error.message}`) }); await rpc.initialize();
       // New native builds perform network workspace discovery in account/read.
       // Synthetic accounts deliberately remain offline; inspect the applied cache.
-      assert.equal(JSON.parse(fs.readFileSync(path.join(shared, 'auth.json'))).tokens.account_id, `synthetic-${profile === main ? 'main' : 'second'}`);
+      assert.equal(JSON.parse(fs.readFileSync(path.join(home, 'auth.json'))).tokens.account_id, `synthetic-${profile === main ? 'main' : 'second'}`);
       await rpc.call('config/read', { includeLayers: false });
+      await rpc.call('config/value/write', { keyPath: 'model', value: 'gpt-5.1-codex-mini', mergeStrategy: 'replace' });
+      assert.match(fs.readFileSync(path.join(shared, 'config.toml'), 'utf8'), /gpt-5.1-codex-mini/);
       const sandbox = await rpc.call('windowsSandbox/readiness', {});
       if (readiness === undefined) readiness = sandbox; else assert.deepEqual(sandbox, readiness);
       await rpc.call('thread/read', { threadId });
       await rpc.close(); rpc = undefined;
-      await manager.persist(profile.id);
+      await manager.persist(profile.id, home);
+      assert.equal(fs.readFileSync(path.join(shared, 'auth.json'), 'utf8'), original);
+      await standalone.call('config/read', { includeLayers: false });
+      assert.equal(standalone.child.exitCode, null);
       assert.equal(readJson(path.join(root, 'runtime.json')).state, 'exited');
       assert.equal(fs.readFileSync(path.join(shared, '.sandbox/stability-sentinel'), 'utf8'), 'preserve');
       assert.equal(fs.existsSync(rollout), true);
     }
-    await manager.restore(); assert.equal(fs.readFileSync(path.join(shared, 'auth.json'), 'utf8'), original);
-    console.log('PASS: compiled launcher/broker/native startup, Main -> Second -> Main identity, stable sandbox readiness and history, clean restart, encrypted-original restore. Synthetic accounts; no model turns, sandbox setup or real credentials.');
+    await standalone.close(); standalone = undefined;
+    console.log('PASS: production launcher/broker/native startup with a separate native client left running, Main -> Second -> Main, unchanged standalone auth, stable sandbox readiness and shared history. No process-check bypass, real credentials, model turns or sandbox setup.');
   } finally {
     if (rpc) await rpc.close();
+    if (standalone) await standalone.close();
     if (broker) await broker.dispose();
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }

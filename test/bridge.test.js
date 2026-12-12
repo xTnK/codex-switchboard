@@ -52,6 +52,12 @@ test('real bridge subprocess refuses mid-turn switches, preserves refresh and ex
   await call('config/value/write', { keyPath: 'model', value: 'synthetic-value', mergeStrategy: 'replace' });
   assert.equal(fs.readFileSync(path.join(shared, 'config.toml'), 'utf8'), 'model="synthetic-value"\n');
   assert.equal(fs.readFileSync(path.join(home, 'config.toml'), 'utf8'), 'model="synthetic-value"\n');
+  const racing = call('config/value/write', { keyPath: 'model', value: 'delayed-test', mergeStrategy: 'replace' });
+  await new Promise(resolve => setTimeout(resolve, 40));
+  fs.writeFileSync(path.join(shared, 'config.toml'), 'model="changed-in-standalone"\n');
+  assert.ok((await racing).error, 'concurrent standalone edits must be reported rather than overwritten');
+  assert.equal(fs.readFileSync(path.join(shared, 'config.toml'), 'utf8'), 'model="changed-in-standalone"\n');
+  assert.equal(fs.readFileSync(path.join(home, 'config.toml'), 'utf8'), 'model="changed-in-standalone"\n');
   const denied = await call('account/logout'); assert.ok(denied.error);
   const stopped = await control(record, 'stop'); assert.equal(stopped.stopped, true);
   assert.equal(await exit, 0, errors);

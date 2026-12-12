@@ -14,12 +14,12 @@ function setup(t) {
   fs.mkdirSync(shared); fs.mkdirSync(stateRoot);
   const s = storage(), calls = [], settingsWrites = [], values = new Map([['sharedHome', shared]]);
   const vscode = {
-    StatusBarAlignment: { Right: 1 }, ConfigurationTarget: { Global: 1 },
+    StatusBarAlignment: { Right: 1 }, ConfigurationTarget: { Global: 1 }, ProgressLocation: { Notification: 15 },
     workspace: { isTrusted: true, getConfiguration() { return {
       inspect(key) { return { globalValue: values.get(key) }; },
       async update(key, value) { settingsWrites.push({ key, value, enabled: s.state.get('enabled') }); values.set(key, value); },
     }; } },
-    window: { createStatusBarItem() { return { show() {}, dispose() {} }; }, showInformationMessage() {}, async showWarningMessage() { return 'Enable and reload'; } },
+    window: { createStatusBarItem() { return { show() {}, dispose() {} }; }, showInformationMessage() {}, async showWarningMessage() { return 'Enable and reload'; }, async withProgress(_options, task) { return task({}, { isCancellationRequested: false }); } },
     commands: { async executeCommand(name) { calls.push(name); } },
   };
   const previous = Module._load;
@@ -36,7 +36,7 @@ function setup(t) {
 }
 async function enabled(f) {
   await f.s.state.update('enabled', true);
-  writeJson(path.join(f.stateRoot, 'launch.json'), { version: 2, implementationVersion: '0.2.0', cli: process.execPath, shared: f.shared });
+  writeJson(path.join(f.stateRoot, 'launch.json'), { version: 3, implementationVersion: '0.3.0', cli: process.execPath, shared: f.shared });
 }
 async function activateNative(f) {
   await f.c.ensureBroker();
@@ -53,24 +53,26 @@ async function activateNative(f) {
   }
 }
 
-test('A to B switch uses one home, persists latest tokens and restores the original sign-in', async t => {
+test('switching accounts leaves a simultaneous standalone sign-in untouched', async t => {
   const f = setup(t), { c, s, calls, shared } = f;
   const first = await c.vault.add('A', auth('A')), second = await c.vault.add('B', auth('B'));
   await s.state.update('selected', first.id); await enabled(f);
-  fs.writeFileSync(path.join(shared, 'auth.json'), auth('original'));
+  fs.writeFileSync(path.join(shared, 'auth.json'), auth('A'));
   fs.mkdirSync(path.join(shared, 'sessions')); fs.writeFileSync(path.join(shared, 'sessions/sentinel'), 'history');
   fs.mkdirSync(path.join(shared, '.sandbox')); fs.writeFileSync(path.join(shared, '.sandbox/setup_marker.json'), 'stable setup marker');
   await c.prepare(first.id); await activateNative(f);
+  assert.equal(c.record().home, shared);
   atomicWrite(path.join(shared, 'auth.json'), auth('A', 'dummy-latest-A'));
   c.choose = async () => second; await c.exclusive(() => c.switchAccount()); await activateNative(f);
   assert.equal((await c.vault.get(first.id)).text, auth('A', 'dummy-latest-A'));
-  assert.equal(c.record().profileId, second.id); assert.equal(c.record().home, shared);
-  assert.equal(fs.readFileSync(path.join(shared, 'auth.json'), 'utf8'), auth('B'));
-  assert.equal(fs.readFileSync(path.join(shared, 'sessions/sentinel'), 'utf8'), 'history');
-  assert.equal(fs.readFileSync(path.join(shared, '.sandbox/setup_marker.json'), 'utf8'), 'stable setup marker');
+  const privateHome = c.record().home;
+  assert.notEqual(privateHome, shared);
+  assert.equal(fs.readFileSync(path.join(privateHome, 'auth.json'), 'utf8'), auth('B'));
+  assert.equal(fs.readFileSync(path.join(shared, 'auth.json'), 'utf8'), auth('A', 'dummy-latest-A'));
+  assert.equal(fs.readFileSync(path.join(privateHome, 'sessions/sentinel'), 'utf8'), 'history');
+  assert.equal(fs.readFileSync(path.join(privateHome, '.sandbox/setup_marker.json'), 'utf8'), 'stable setup marker');
+  await c.recover(); assert.ok(fs.existsSync(privateHome));
   assert.deepEqual(calls, ['workbench.action.reloadWindow']);
-  await c.recover(); await c.sharedAuth().restore();
-  assert.equal(fs.readFileSync(path.join(shared, 'auth.json'), 'utf8'), auth('original'));
 });
 
 test('enable commits state before settings change but does not switch a live cache itself', async t => {
@@ -112,7 +114,7 @@ test('SecretStorage failure retains the final active cache and runtime record', 
   await c.prepare(first.id); await activateNative(f);
   c.vault.save = async () => { throw new Error('SecretStorage unavailable'); };
   await assert.rejects(c.recover(), /unavailable/);
-  assert.ok(c.record()); assert.equal(fs.existsSync(path.join(shared, 'auth.json')), true);
+  assert.ok(c.record()); assert.equal(fs.existsSync(path.join(c.record().home, 'auth.json')), true);
   c.vault.save = async () => {}; await c.recover();
 });
 
@@ -123,9 +125,10 @@ test('serialized polling never overwrites a newer rotated token', async t => {
   await c.prepare(first.id); await activateNative(f);
   const store = s.secrets.store;
   s.secrets.store = async (key, value) => { if (value.includes('dummy-slow')) await new Promise(r => setTimeout(r, 30)); await store(key, value); };
-  atomicWrite(path.join(shared, 'auth.json'), auth('dummy-user', 'dummy-slow'));
+  const home = c.record().home;
+  atomicWrite(path.join(home, 'auth.json'), auth('dummy-user', 'dummy-slow'));
   const old = c.persist(); await new Promise(r => setImmediate(r));
-  atomicWrite(path.join(shared, 'auth.json'), auth('dummy-user', 'dummy-newest'));
+  atomicWrite(path.join(home, 'auth.json'), auth('dummy-user', 'dummy-newest'));
   await Promise.all([old, c.persist()]);
   assert.equal((await c.vault.get(first.id)).text, auth('dummy-user', 'dummy-newest'));
   await c.recover();
@@ -144,17 +147,18 @@ test('cold start chooses saved Main even when Second is listed first', async t =
   const f = setup(t), { c, s, shared } = f;
   await c.vault.add('Second', auth('second')); const main = await c.vault.add('Main', auth('main'));
   await s.state.update('selected', main.id); await enabled(f);
-  await c.activate(); assert.equal(c.record().profileId, main.id); assert.equal(c.record().home, shared);
+  await c.activate(); assert.equal(c.record().profileId, main.id); assert.equal(c.record().home, c.concurrentAuth().privateHome(main.id));
   assert.equal(fs.existsSync(path.join(shared, 'auth.json')), false);
-  await activateNative(f); assert.equal(fs.readFileSync(path.join(shared, 'auth.json'), 'utf8'), auth('main'));
+  await activateNative(f); assert.equal(fs.readFileSync(path.join(c.record().home, 'auth.json'), 'utf8'), auth('main'));
+  assert.equal(fs.existsSync(path.join(shared, 'auth.json')), false);
   await c.recover();
 });
 
-test('startup replaces stale prepared selection without replacing the home', async t => {
+test('startup replaces stale prepared selection with the correct permanent home', async t => {
   const f = setup(t), { c, s, shared } = f;
   const second = await c.vault.add('Second', auth('second')), main = await c.vault.add('Main', auth('main'));
   const old = await c.prepare(second.id); await s.state.update('selected', main.id); await enabled(f);
-  await c.activate(); assert.equal(c.record().profileId, main.id); assert.equal(c.record().home, old.home); assert.equal(old.home, shared);
+  await c.activate(); assert.equal(c.record().profileId, main.id); assert.notEqual(c.record().home, old.home); assert.equal(c.record().home, c.concurrentAuth().privateHome(main.id));
   await c.recover();
 });
 
@@ -192,7 +196,7 @@ test('an old generated integration is not silently migrated while enabled', asyn
   writeJson(path.join(stateRoot, 'launch.json'), { version: 1, cli: process.execPath, shared });
   writeJson(path.join(stateRoot, 'runtime.json'), { version: 1, profileId: first.id, ownerPid: process.pid, state: 'exited', pid: 0, home });
   await c.activate(); assert.equal(c.upgradeRequired, true);
-  await assert.rejects(c.switchAccount(), /Disable Integration/);
+  await assert.rejects(c.switchAccount(), /Enable Integration/);
   assert.equal(fs.existsSync(path.join(shared, 'auth.json')), false);
   assert.equal(fs.existsSync(path.join(home, 'auth.json')), true);
   await c.recover(); assert.equal(fs.existsSync(home), false);
@@ -227,5 +231,64 @@ test('a deactivated host may remain alive after releasing its broker lease', asy
   assert.equal(c.record().ownerPid, process.pid);
   assert.equal(c.record().profileId, main.id);
   assert.notEqual(c.record().runId, old.runId);
+  await c.recover();
+});
+
+test('a removed executable setting is repairable without changing standalone credentials', async t => {
+  const f = setup(t), { c, s, shared, settingsWrites } = f;
+  const main = await c.vault.add('Main', auth('main'));
+  fs.writeFileSync(path.join(shared, 'auth.json'), auth('main', 'standalone-latest'));
+  await s.state.update('selected', main.id); await s.state.update('launcher', 'old-managed-launcher'); await enabled(f);
+  await c.activate(); assert.equal(c.detached, true); assert.equal(c.record(), undefined);
+  await assert.rejects(c.switchAccount(), /Enable Integration/);
+  await c.exclusive(() => c.enable());
+  assert.equal(c.record().version, 3); assert.equal(c.record().home, shared);
+  assert.equal(c.detached, false);
+  assert.equal(settingsWrites[0].key, 'cliExecutable');
+  assert.equal(fs.readFileSync(path.join(shared, 'auth.json'), 'utf8'), auth('main', 'standalone-latest'));
+  await c.recover();
+});
+
+test('disabling v3 does not restore an old v2 backup over a running standalone sign-in', async t => {
+  const f = setup(t), { c, s, shared } = f;
+  const main = await c.vault.add('Main', auth('main'));
+  fs.writeFileSync(path.join(shared, 'auth.json'), auth('main'));
+  await s.state.update('selected', main.id); await enabled(f); await c.prepare(main.id);
+  await s.secrets.store('codex-switchboard.original-auth.v1', 'retained legacy backup');
+  await c.disable();
+  assert.equal(s.state.get('enabled'), false);
+  assert.equal(fs.readFileSync(path.join(shared, 'auth.json'), 'utf8'), auth('main'));
+  assert.equal(await s.secrets.get('codex-switchboard.original-auth.v1'), 'retained legacy backup');
+});
+
+test('repairing a never-started canonical launch respects a changed standalone account', async t => {
+  const f = setup(t), { c, s, shared } = f;
+  const main = await c.vault.add('Main', auth('main'));
+  fs.writeFileSync(path.join(shared, 'auth.json'), auth('main'));
+  await s.state.update('selected', main.id); await enabled(f); await c.prepare(main.id);
+  fs.writeFileSync(path.join(shared, 'auth.json'), auth('standalone-changed'));
+  await c.exclusive(() => c.enable());
+  assert.equal(c.record().home, c.concurrentAuth().privateHome(main.id));
+  assert.equal(fs.readFileSync(path.join(shared, 'auth.json'), 'utf8'), auth('standalone-changed'));
+  await c.recover();
+});
+
+test('switching during launcher startup waits instead of connecting to a nonexistent pipe', async t => {
+  const f = setup(t), { c, s, stateRoot } = f;
+  const main = await c.vault.add('Main', auth('main')); await s.state.update('selected', main.id); await enabled(f);
+  const record = await c.prepare(main.id);
+  writeJson(path.join(stateRoot, 'runtime.json'), { ...record, state: 'starting', pid: process.ppid });
+  const timer = setTimeout(() => writeJson(path.join(stateRoot, 'runtime.json'), { ...record, state: 'exited', pid: 0 }), 100);
+  try { await c.stop(); assert.equal(c.record(), undefined); }
+  finally { clearTimeout(timer); }
+});
+
+test('the broker refreshes an executable path prepared before an official extension update', async t => {
+  const f = setup(t), { c, s, shared, stateRoot } = f;
+  const main = await c.vault.add('Main', auth('main')); await s.state.update('selected', main.id); await enabled(f);
+  c.cli = async () => path.join(shared, 'removed-native.exe'); await c.prepare(main.id);
+  c.cli = async () => process.execPath;
+  await activateNative(f);
+  assert.equal(readJson(path.join(stateRoot, 'launch.json')).cli, process.execPath);
   await c.recover();
 });
