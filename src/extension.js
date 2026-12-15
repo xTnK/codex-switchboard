@@ -172,38 +172,68 @@ class Controller {
     const item = await vscode.window.showQuickPick(profiles.map(profile => ({ label: profile.label, description: profile.id === selected ? 'Selected' : '', profile })), { title });
     return item?.profile;
   }
-  async addAccount() {
-    const label = await this.label(); if (!label) return;
+  async browserLogin(title, save) {
     const cli = await this.cli();
     const loginRoot = privateDirectory(path.join(this.root, 'logins'));
     const home = privateDirectory(path.join(loginRoot, crypto.randomUUID()));
-    atomicWrite(path.join(home, 'config.toml'), 'cli_auth_credentials_store = "file"\n');
-    const terminal = vscode.window.createTerminal({ name: 'Codex Switchboard â€” official login', shellPath: cli, shellArgs: ['login'], env: { CODEX_HOME: home, ELECTRON_RUN_AS_NODE: null }, isTransient: true });
-    terminal.show();
-    let stored = false;
+    let terminal;
     try {
-      const auth = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: 'Complete the official Codex sign-in in your browser', cancellable: true }, async (_, cancellation) => {
+      atomicWrite(path.join(home, 'config.toml'), 'cli_auth_credentials_store = "file"\n');
+      terminal = vscode.window.createTerminal({ name: 'Codex Switchboard official login', shellPath: cli, shellArgs: ['login'], env: { CODEX_HOME: home, ELECTRON_RUN_AS_NODE: null }, isTransient: true });
+      terminal.show();
+      const auth = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title, cancellable: true }, async (_, cancellation) => {
         const end = Date.now() + 5 * 60 * 1000;
         while (Date.now() < end) {
-          if (cancellation.isCancellationRequested) throw new Error('Sign-in cancelled.');
+          if (cancellation.isCancellationRequested) return;
           if (terminal.exitStatus) {
             if (terminal.exitStatus.code === 0 && fs.existsSync(path.join(home, 'auth.json'))) return readAuth(path.join(home, 'auth.json'));
             throw new Error('Official sign-in ended without a successful ChatGPT credential cache.');
           }
           await new Promise(resolve => setTimeout(resolve, 350));
         }
-        throw new Error('Sign-in timed out. Run Add Account to try again.');
+        throw new Error('Sign-in timed out. Run the command again to retry.');
       });
-      const profile = await this.vault.add(label, auth.text, readArtifacts(home)); stored = true;
+      if (auth) await save(auth.text, readArtifacts(home));
+    } finally {
+      terminal?.dispose();
+      // Allow the terminal child to release auth-file handles first.
+      if (terminal) await new Promise(resolve => setTimeout(resolve, 300));
+      try { removeOwnedDirectory(loginRoot, home); }
+      catch { vscode.window.showWarningMessage('A protected temporary login directory could not be removed. Use Diagnostics after closing Codex to clean it.'); }
+    }
+  }
+  async addAccount() {
+    const label = await this.label(); if (!label) return;
+    await this.browserLogin('Complete the official Codex sign-in in your browser', async (auth, artifacts) => {
+      const profile = await this.vault.add(label, auth, artifacts);
       if (!this.context.globalState.get('selected')) await this.context.globalState.update('selected', profile.id);
       vscode.window.showInformationMessage('Account saved in VS Code SecretStorage. Enable integration when you are ready.');
-    } finally {
-      terminal.dispose();
-      // The terminal owns its child. Allow it to release auth-file handles first.
-      await new Promise(resolve => setTimeout(resolve, 300));
-      try { removeOwnedDirectory(loginRoot, home); }
-      catch { if (stored) vscode.window.showWarningMessage('Sign-in saved, but its protected temporary login directory could not be removed. Use Diagnostics after closing Codex to clean it.'); }
-    }
+    });
+  }
+  async reconnectAccount() {
+    const profile = await this.choose('Reconnect a saved account using its original ChatGPT account and workspace');
+    if (!profile) return;
+    this.checkedRecord();
+    await this.browserLogin(`Sign in to ${profile.label} with its original ChatGPT account and workspace`, async (auth, artifacts) => {
+      this.vault.checkReconnect(profile.id, auth);
+      const record = this.checkedRecord();
+      const selected = this.context.globalState.get('selected');
+      const enabled = this.context.globalState.get('enabled', false);
+      const restart = enabled && !this.detached && !this.upgradeRequired && (selected === profile.id || record?.profileId === profile.id);
+      const save = () => this.vault.reconnect(profile.id, auth, artifacts);
+      if (record?.profileId === profile.id) await this.stop({ profileId: profile.id, save });
+      else await save();
+      if (restart) {
+        try {
+          await this.ensureBroker();
+          await this.prepare(selected);
+        } catch {
+          throw new Error('The fresh sign-in was saved. Run Enable Integration to restart Codex with it.');
+        }
+        this.reloadRequested = true;
+      }
+      vscode.window.showInformationMessage(restart ? `Reconnected ${profile.label}. Reloading Codex.` : `Reconnected ${profile.label}. Its fresh sign-in will be used when selected.`);
+    });
   }
   async importAccount() {
     const label = await this.label(); if (!label) return;
@@ -227,29 +257,35 @@ class Controller {
     });
     this.saving = next; return next;
   }
-  async recover() {
-    const record = this.checkedRecord(); if (!record) return;
+  async recover(reconnection) {
+    const record = this.checkedRecord();
+    if (!record) { await reconnection?.save(); return; }
     if (alive(record.pid)) throw new Error('Another managed Codex backend is still running. Close its window before recovering.');
     const lock = path.join(this.root, 'backend.lock');
     if (fs.existsSync(lock) && alive(readJson(lock).pid)) throw new Error('Backend lock still belongs to a running process.');
-    await this.persist(record); // Do not delete a refreshed token until the vault write succeeds.
-    if (record.version === 3 && (record.state !== 'prepared' || path.relative(this.shared(), record.home) !== '')) await this.concurrentAuth().release(record.profileId, record.home);
-    if (![2, 3].includes(record.version)) removeOwnedDirectory(path.join(this.shared(), '.switchboard-runtime'), record.home);
+    if (reconnection) {
+      if (record.profileId !== reconnection.profileId) throw new Error('The active account changed during reconnection. Retry Reconnect Account.');
+      // Save the verified login before retiring the runtime. Keep both old
+      // cache and metadata available if SecretStorage rejects the write.
+      await reconnection.save();
+    } else {
+      await this.persist(record);
+      if (record.version === 3 && (record.state !== 'prepared' || path.relative(this.shared(), record.home) !== '')) await this.concurrentAuth().release(record.profileId, record.home);
+      if (![2, 3].includes(record.version)) removeOwnedDirectory(path.join(this.shared(), '.switchboard-runtime'), record.home);
+    }
     fs.unlinkSync(path.join(this.root, 'runtime.json'));
     if (fs.existsSync(lock)) fs.unlinkSync(lock);
     this.lastAuthHash = '';
   }
-  async stop() {
+  async stop(reconnection) {
     let record = this.checkedRecord();
-    if (!record) return;
-    if (record.state === 'prepared' || record.state === 'exited' || !alive(record.pid)) return this.recover();
+    if (!record || record.state === 'prepared' || record.state === 'exited' || !alive(record.pid)) return this.recover(reconnection);
     await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: 'Waiting for Codex to finish before changing accounts', cancellable: true }, async (_, cancellation) => {
       const end = Date.now() + 120000;
       while (Date.now() < end) {
         if (cancellation.isCancellationRequested) throw new Error('Account switch cancelled.');
         record = this.checkedRecord();
-        if (!record) return;
-        if (record.state === 'exited' || !alive(record.pid)) { await this.recover(); return; }
+        if (!record || record.state === 'exited' || !alive(record.pid)) { await this.recover(reconnection); return; }
         // A launcher publishes starting metadata before its control pipe is
         // listening. Do not mistake that normal startup interval for a crash.
         if (record.state === 'starting') { await new Promise(resolve => setTimeout(resolve, 100)); continue; }
@@ -261,7 +297,7 @@ class Controller {
             // The wrapper writes its exited record after acknowledging the request.
             for (let i = 0; i < 100 && alive(record.pid); i++) await new Promise(resolve => setTimeout(resolve, 50));
             if (alive(record.pid)) throw new Error('The backend stopped but its launcher is still exiting. No account was changed; retry shortly.');
-            await this.recover(); return;
+            await this.recover(reconnection); return;
           }
         }
         await new Promise(resolve => setTimeout(resolve, 350));
@@ -521,7 +557,7 @@ class Controller {
 
 async function activate(context) {
   controller = new Controller(context);
-  const commands = { addAccount: 'addAccount', importAccount: 'importAccount', switchAccount: 'switchAccount', removeAccount: 'removeAccount', enable: 'enable', disable: 'disable', importHistory: 'importHistory' };
+  const commands = { addAccount: 'addAccount', reconnectAccount: 'reconnectAccount', importAccount: 'importAccount', switchAccount: 'switchAccount', removeAccount: 'removeAccount', enable: 'enable', disable: 'disable', importHistory: 'importHistory' };
   for (const [name, method] of Object.entries(commands)) context.subscriptions.push(vscode.commands.registerCommand(`codexSwitchboard.${name}`, () => controller.exclusive(() => controller[method]()).catch(error => vscode.window.showErrorMessage(error.message))));
   context.subscriptions.push(vscode.commands.registerCommand('codexSwitchboard.diagnostics', () => controller.diagnostics().catch(() => vscode.window.showErrorMessage('Diagnostics could not read valid Switchboard state. No credentials were changed.'))));
   try { await controller.activate(); }
@@ -530,7 +566,7 @@ async function activate(context) {
     controller.updateStatus();
     vscode.window.showErrorMessage(`Codex Switchboard could not start: ${controller.startupFailure} Run Show Diagnostics.`);
   }
-  return { version: '0.3.0' };
+  return { version: context.extension.packageJSON.version };
 }
 async function deactivate() { if (controller) { try { await controller.dispose(); } catch {} } }
 module.exports = { activate, deactivate, Controller };

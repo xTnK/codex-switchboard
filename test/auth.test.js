@@ -18,6 +18,22 @@ test('refresh keeps identity and updates the saved token', async () => {
   await vault.save(p.id, auth('A', 'new-dummy'));
   assert.equal((await vault.get(p.id)).text, auth('A', 'new-dummy'));
 });
+
+test('reconnect repairs an unreadable secret and rejects late writes from an old connection', async () => {
+  const s = storage(), vault = new Vault(s.secrets, s.state);
+  const profile = await vault.add('Main', auth('main'));
+  await s.secrets.store(vault.key(profile.id), '{');
+  await vault.reconnect(profile.id, auth('main', 'fresh'));
+  const { connectionId } = await vault.get(profile.id);
+  assert.ok(connectionId);
+  await vault.save(profile.id, auth('main', 'stale'));
+  assert.equal((await vault.get(profile.id)).text, auth('main', 'fresh'));
+  await vault.save(profile.id, auth('main', 'refreshed'), undefined, connectionId);
+  const saved = await vault.get(profile.id);
+  assert.equal(saved.connectionId, connectionId);
+  assert.equal(saved.text, auth('main', 'refreshed'));
+  assert.deepEqual(vault.list(), [profile]);
+});
 test('per-account session artifacts remain encrypted and survive token refresh', async () => {
   const s = storage(), vault = new Vault(s.secrets, s.state);
   const p = await vault.add('A', auth(), { cap_sid: 'dummy-session-cookie', installation_id: 'dummy-installation' });

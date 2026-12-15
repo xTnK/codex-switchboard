@@ -13,13 +13,27 @@ function setup(t) {
   const root = temporary(t), shared = path.join(root, 'shared'), stateRoot = path.join(root, 'extension-state');
   fs.mkdirSync(shared); fs.mkdirSync(stateRoot);
   const s = storage(), calls = [], settingsWrites = [], values = new Map([['sharedHome', shared]]);
+  const browser = { text: undefined, cancelled: false, homes: [] };
   const vscode = {
     StatusBarAlignment: { Right: 1 }, ConfigurationTarget: { Global: 1 }, ProgressLocation: { Notification: 15 },
     workspace: { isTrusted: true, getConfiguration() { return {
       inspect(key) { return { globalValue: values.get(key) }; },
       async update(key, value) { settingsWrites.push({ key, value, enabled: s.state.get('enabled') }); values.set(key, value); },
     }; } },
-    window: { createStatusBarItem() { return { show() {}, dispose() {} }; }, showInformationMessage() {}, async showWarningMessage() { return 'Enable and reload'; }, async withProgress(_options, task) { return task({}, { isCancellationRequested: false }); } },
+    window: {
+      createStatusBarItem() { return { show() {}, dispose() {} }; },
+      createTerminal(options) {
+        assert.deepEqual(options.shellArgs, ['login']);
+        const home = options.env.CODEX_HOME;
+        assert.ok(home.startsWith(path.join(stateRoot, 'logins') + path.sep));
+        browser.homes.push(home);
+        if (browser.text) fs.writeFileSync(path.join(home, 'auth.json'), browser.text);
+        return { exitStatus: { code: 0 }, show() {}, dispose() {} };
+      },
+      showInformationMessage() {},
+      async showWarningMessage() { return 'Enable and reload'; },
+      async withProgress(_options, task) { return task({}, { isCancellationRequested: browser.cancelled }); },
+    },
     commands: { async executeCommand(name) { calls.push(name); } },
   };
   const previous = Module._load;
@@ -32,7 +46,7 @@ function setup(t) {
   const context = { globalStorageUri: { fsPath: stateRoot }, globalState: s.state, secrets: s.secrets, subscriptions: [], extensionPath: path.resolve('.') };
   const c = new Controller(context); c.cli = async () => process.execPath;
   t.after(() => c.dispose());
-  return { c, s, calls, shared, stateRoot, settingsWrites };
+  return { c, s, calls, shared, stateRoot, settingsWrites, browser };
 }
 async function enabled(f) {
   await f.s.state.update('enabled', true);
@@ -52,6 +66,90 @@ async function activateNative(f) {
     writeJson(path.join(f.stateRoot, 'runtime.json'), { ...record, state: 'exited', pid: 0 });
   }
 }
+
+test('reconnecting the selected account repairs a missing secret without adopting its stale native sign-in', async t => {
+  const f = setup(t), { c, s, shared, browser, calls } = f;
+  const main = await c.vault.add('Main', auth('main', 'expired'));
+  const original = auth('main', 'standalone-old');
+  fs.writeFileSync(path.join(shared, 'auth.json'), original);
+  await s.state.update('selected', main.id); await enabled(f);
+  await c.prepare(main.id); await activateNative(f);
+  await s.secrets.delete(c.vault.key(main.id));
+  c.choose = async () => main;
+  browser.text = auth('main', 'fresh-browser-login');
+  await c.exclusive(() => c.reconnectAccount());
+  assert.deepEqual(c.vault.list(), [main]);
+  assert.equal(s.state.get('selected'), main.id);
+  assert.deepEqual(calls, ['workbench.action.reloadWindow']);
+  const privateHome = c.record().home;
+  assert.notEqual(privateHome, shared);
+  await activateNative(f);
+  assert.equal(fs.readFileSync(path.join(privateHome, 'auth.json'), 'utf8'), browser.text);
+  assert.equal(fs.readFileSync(path.join(shared, 'auth.json'), 'utf8'), original);
+  assert.equal(fs.readdirSync(path.join(c.root, 'logins')).length, 0);
+  await c.recover();
+});
+
+test('reconnecting an inactive account takes effect on its next switch without reloading first', async t => {
+  const f = setup(t), { c, s, calls, browser } = f;
+  const first = await c.vault.add('First', auth('first')), second = await c.vault.add('Second', auth('second'));
+  await s.state.update('selected', first.id); await enabled(f);
+  await c.prepare(first.id); await activateNative(f);
+  const current = c.record();
+  const inactiveHome = await c.concurrentAuth().choose(second.id);
+  await c.concurrentAuth().activate(second.id, inactiveHome);
+  c.choose = async () => second;
+  browser.text = auth('second', 'fresh-browser-login');
+  await c.exclusive(() => c.reconnectAccount());
+  assert.equal(c.record().runId, current.runId);
+  assert.equal(s.state.get('selected'), first.id);
+  assert.deepEqual(calls, []);
+  await c.concurrentAuth().persist(second.id, inactiveHome);
+  assert.equal((await c.vault.get(second.id)).text, browser.text);
+  await c.exclusive(() => c.switchAccount()); await activateNative(f);
+  assert.equal(c.record().home, inactiveHome);
+  assert.equal(fs.readFileSync(path.join(inactiveHome, 'auth.json'), 'utf8'), browser.text);
+  await c.recover();
+});
+
+test('cancelling browser login or choosing the wrong identity preserves the selected credential', async t => {
+  const f = setup(t), { c, s, browser, calls } = f;
+  const main = await c.vault.add('Main', auth('main'));
+  await s.state.update('selected', main.id); await enabled(f);
+  await c.prepare(main.id); await activateNative(f);
+  const current = c.record();
+  c.choose = async () => main;
+  browser.cancelled = true;
+  await c.exclusive(() => c.reconnectAccount());
+  browser.cancelled = false;
+  browser.text = auth('other');
+  await assert.rejects(c.exclusive(() => c.reconnectAccount()), /different account or workspace/);
+  assert.equal(c.record().runId, current.runId);
+  assert.equal((await c.vault.get(main.id)).text, auth('main'));
+  assert.deepEqual(calls, []);
+  assert.ok(browser.homes.every(home => !fs.existsSync(home)));
+  await c.recover();
+});
+
+test('failed SecretStorage write during reconnect preserves the recovery record and cache', async t => {
+  const f = setup(t), { c, s, browser, calls } = f;
+  const main = await c.vault.add('Main', auth('main'));
+  await s.state.update('selected', main.id); await enabled(f);
+  await c.prepare(main.id); await activateNative(f);
+  const current = c.record();
+  c.choose = async () => main;
+  browser.text = auth('main', 'fresh');
+  const store = s.secrets.store;
+  s.secrets.store = async () => { throw new Error('SecretStorage unavailable'); };
+  try {
+    await assert.rejects(c.exclusive(() => c.reconnectAccount()), /SecretStorage unavailable/);
+    assert.equal(c.record().runId, current.runId);
+    assert.equal(fs.readFileSync(path.join(current.home, 'auth.json'), 'utf8'), auth('main'));
+    assert.equal((await c.vault.get(main.id)).text, auth('main'));
+    assert.deepEqual(calls, []);
+  } finally { s.secrets.store = store; }
+  await c.recover();
+});
 
 test('switching accounts leaves a simultaneous standalone sign-in untouched', async t => {
   const f = setup(t), { c, s, calls, shared } = f;

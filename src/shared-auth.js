@@ -67,6 +67,7 @@ class SharedAuth {
   async persistCurrent(profileId) {
     const marker = this.marker();
     if (!marker || marker.stage !== 'active' || marker.profileId !== profileId) return;
+    if ((await this.vault.get(profileId)).connectionId) return;
     const current = readAuth(path.join(this.shared, 'auth.json'));
     const artifacts = readArtifacts(this.shared);
     const hash = crypto.createHash('sha256').update(current.text).update(JSON.stringify(artifacts)).digest('hex');
@@ -91,6 +92,7 @@ class SharedAuth {
   activate(profileId) {
     return this.serial(async () => {
       const saved = await this.vault.get(profileId);
+      if (saved.connectionId) throw new Error('Run Enable Integration to use this reconnected account with the current launcher.');
       const active = this.marker();
       if (active?.stage === 'active' && active.profileId === profileId) {
         const current = readAuth(path.join(this.shared, 'auth.json'));

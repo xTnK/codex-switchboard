@@ -2,6 +2,8 @@
 
 Start with **Codex Switchboard: Show Diagnostics**. It reports operational state without tokens, account emails, prompts, or environment variables.
 
+If a saved account needs a fresh sign-in, run **Codex Switchboard: Reconnect Account** and complete browser login with the original account and workspace. Reconnection also works when the old encrypted credentials are missing or unreadable.
+
 ## Security software removed a transcript
 
 Review Windows Security → Protection history and leave the file protected while the detection is unresolved. **Show Diagnostics** reports recent local Defender transcript alerts using event metadata, without opening chat contents. It does not determine whether a detection is a false positive.

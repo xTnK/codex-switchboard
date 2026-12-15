@@ -2,7 +2,7 @@
 
 A small, dependency-free VS Code companion for switching your own Codex accounts while retaining one local conversation history.
 
-**Status: experimental v0.3.0.** Automated tests and offline native-launcher checks are included. Windows acceptance testing has also exercised two real accounts, model replies through the Codex interface, shared-chat continuation, reloads, a cold start, and persistent sandbox setup. This does not certify subscription entitlements or other platforms. This is independent software, not an OpenAI product or endorsement.
+**Status: experimental v0.3.1.** Automated tests and offline native-launcher checks are included. Windows acceptance testing has also exercised two real accounts, model replies through the Codex interface, shared-chat continuation, reloads, a cold start, and persistent sandbox setup. This does not certify subscription entitlements or other platforms. This is independent software, not an OpenAI product or endorsement.
 
 ## What it does
 
@@ -21,7 +21,7 @@ There are **no runtime or development npm dependencies**, extension-authored out
 
 Requires desktop VS Code 1.96+, the official OpenAI Codex extension, and an available VS Code SecretStorage backend. The default supported setup is a **single local VS Code window on native Windows**. The same source includes macOS/Linux paths and CI coverage, but their real Codex integrations are not manually certified. Standalone native Codex CLI processes may remain running. Multiple managed VS Code windows, remote SSH/WSL/containers and the Codex desktop app remain outside the tested scope.
 
-1. Download `codex-switchboard-0.3.0.vsix` and its SHA-256 file from [Releases](https://github.com/xTnK/codex-switchboard/releases), or build the package yourself.
+1. Download `codex-switchboard-0.3.1.vsix` and its SHA-256 file from [Releases](https://github.com/xTnK/codex-switchboard/releases), or build the package yourself.
 2. In VS Code, run **Extensions: Install from VSIX** and select the package. Installation alone does not replace your Codex executable or import credentials.
 3. Run **Codex Switchboard: Add Account (Browser Login)** for each account. Give each a nickname and complete the official browser sign-in. A temporary terminal runs only `codex login`.
 4. Finish work in this VS Code pane. Standalone Codex processes can keep running; Switchboard stops only its own managed backend.
@@ -29,6 +29,8 @@ Requires desktop VS Code 1.96+, the official OpenAI Codex extension, and an avai
 6. Use the account label in the status bar or **Codex Switchboard: Switch Account**. The switch waits for work to finish and reloads the window; open a conversation from Codex history if its tab is not restored automatically.
 
 Finish detached/background commands before switching; their lifetime is not guaranteed across a backend reload.
+
+If OpenAI signs you out, run **Codex Switchboard: Reconnect Account** from the Command Palette. Choose any saved profile and complete the browser sign-in with its original ChatGPT account and workspace. The profile keeps its name and history. Reconnecting the selected account reloads the managed VS Code window after the backend is idle. For an inactive account, the new sign-in takes effect the next time you switch to it. A reconnected profile uses its fresh browser session in a private home, even if the standalone CLI has the same account signed in.
 
 Startup restores the last account you selected, including when a runtime cache needs to be recreated. It does not automatically choose another account based on subscription or quota. A stale cached selection is reconciled with the saved choice. Reloading the same account keeps its existing refreshed native cache in place. If the saved profile is missing, choose an account explicitly rather than silently falling back to another one.
 
@@ -115,7 +117,7 @@ The stable-home native smoke test additionally checks the v2 broker, applied acc
 node scripts/verify-stable-home.js /absolute/path/to/codex /absolute/path/to/Code
 ```
 
-**Upgrade from v0.1/v0.2, or repair a removed executable setting:** install v0.3.0, reload VS Code, and run **Enable Integration** after current pane work finishes. Existing profiles are retained. This rebuilds the copied launcher and repairs the setting even if old metadata says enabled. v0.3 Disable removes the executable override without restoring an old v0.2 cache over the standalone sign-in; the encrypted legacy backup is retained for manual recovery.
+**Upgrade from v0.1/v0.2, or repair a removed executable setting:** install v0.3.1, reload VS Code, and run **Enable Integration** after current pane work finishes. Existing profiles are retained. This rebuilds the copied launcher and repairs the setting even if old metadata says enabled. v0.3 Disable removes the executable override without restoring an old v0.2 cache over the standalone sign-in; the encrypted legacy backup is retained for manual recovery. An existing v0.3.0 launcher works with v0.3.1 after a window reload.
 
 ## Source review
 

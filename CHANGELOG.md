@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.1
+
+- Add **Reconnect Account** to repeat official browser sign-in for any saved profile while preserving its name, selection, and history.
+- Reject a different account or workspace before replacing credentials. Bind native caches to the new login so expired sessions cannot overwrite it.
+- Restart the selected account after successful reconnection. Save inactive account sign-ins for their next use.
+
 ## 0.3.0 — 2026-12-12
 
 - Allow standalone native Codex processes during managed startup and account switches. Reuse a matching normal-home cache and isolate other accounts in permanent private homes, leaving the standalone sign-in unchanged.

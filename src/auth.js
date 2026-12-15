@@ -55,7 +55,7 @@ class Vault {
   key(id) { return `codex-switchboard.auth.${id}`; }
   async add(label, text, artifacts = {}) {
     const { fingerprint } = inspectAuth(text);
-    if (this.list().some(p => p.fingerprint === fingerprint)) throw new Error('This account is already saved. Remove its old entry before signing in again.');
+    if (this.list().some(p => p.fingerprint === fingerprint)) throw new Error('This account is already saved. Use Codex Switchboard: Reconnect Account to sign in again.');
     const profile = { id: crypto.randomUUID(), label, fingerprint };
     await this.secrets.store(this.key(profile.id), JSON.stringify({ version: 1, authText: text, artifacts }));
     try { await this.state.update('profiles', [...this.list(), profile]); }
@@ -65,18 +65,30 @@ class Vault {
   async get(id) {
     const profile = this.list().find(p => p.id === id);
     const stored = profile && await this.secrets.get(this.key(id));
-    if (!profile || !stored) throw new Error('Saved sign-in is unavailable. Sign into this account again.');
+    if (!profile || !stored) throw new Error('Saved sign-in is unavailable. Use Codex Switchboard: Reconnect Account.');
     let envelope;
-    try { envelope = JSON.parse(stored); } catch { throw new Error('The saved credential envelope is unreadable. Sign into the account again.'); }
+    try { envelope = JSON.parse(stored); } catch { throw new Error('The saved credential envelope is unreadable. Use Codex Switchboard: Reconnect Account.'); }
     const text = envelope.authText;
     if (envelope.version !== 1 || typeof text !== 'string') throw new Error('The saved credential format is unsupported.');
     if (inspectAuth(text).fingerprint !== profile.fingerprint) throw new Error('Saved account identity does not match its profile.');
-    return { profile, text, artifacts: envelope.artifacts || {} };
+    return { profile, text, artifacts: envelope.artifacts || {}, connectionId: envelope.connectionId };
   }
-  async save(id, text, artifacts) {
-    const { profile, artifacts: previous } = await this.get(id);
+  checkReconnect(id, text) {
+    const profile = this.list().find(p => p.id === id);
+    if (!profile) throw new Error('That saved account is no longer available.');
+    if (inspectAuth(text).fingerprint !== profile.fingerprint) throw new Error('The browser signed in to a different account or workspace. Reconnect using the original account and workspace.');
+  }
+  async reconnect(id, text, artifacts) {
+    // Profile identity lives outside the secret, so repair works even if the
+    // old credential envelope is missing or unreadable.
+    this.checkReconnect(id, text);
+    await this.secrets.store(this.key(id), JSON.stringify({ version: 1, authText: text, artifacts, connectionId: crypto.randomUUID() }));
+  }
+  async save(id, text, artifacts, connectionId) {
+    const { profile, artifacts: previous, connectionId: current } = await this.get(id);
+    if (current !== connectionId) return;
     if (inspectAuth(text).fingerprint !== profile.fingerprint) throw new Error('Codex changed accounts inside this session. The original saved account was not overwritten.');
-    await this.secrets.store(this.key(id), JSON.stringify({ version: 1, authText: text, artifacts: artifacts || previous }));
+    await this.secrets.store(this.key(id), JSON.stringify({ version: 1, authText: text, artifacts: artifacts || previous, connectionId }));
   }
   async remove(id) {
     await this.secrets.delete(this.key(id));
